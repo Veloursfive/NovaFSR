@@ -1,0 +1,20 @@
+# Runtime state, driver backups & logs (NEVER commit!)
+backups/
+state/
+logs/
+
+# Build artifacts & release packages (distribute via GitHub Releases)
+*.exe
+*.dll
+*.pdb
+*.zip
+*.7z
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vs/
+.vscode/
+*.user

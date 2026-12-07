@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "description": "NovaFSR 外置特征规则库（用于定位 amdxcffx64.dll 公钥校验位置，更新新驱动时可仅更新此文件）",
+  "rules": [
+    {
+      "name": "主代码特征（AMD RSA-539 公钥比对）",
+      "type": "direct",
+      "pattern": "81 7C 24 68 1B 02 00 00 48 8B 75 80 75 ?? 41 B8 1B 02 00 00 48 8D 15 ?? ?? ?? ?? 48 8B CE E8 ?? ?? ?? ?? ?? ?? 41 0F 44 ??",
+      "patchDelta": 35,
+      "originalBytes": "85 C0",
+      "patchedBytes": "31 C0"
+    },
+    {
+      "name": "备用代码特征（公钥长度 0x21B + test/cmove 窗口）",
+      "type": "anchored",
+      "anchorPattern": "41 B8 1B 02 00 00",
+      "subPattern": "?? ?? 41 0F 44",
+      "windowBytes": 160,
+      "originalBytes": "85 C0",
+      "patchedBytes": "31 C0"
+    }
+  ]
+}

@@ -116,6 +116,8 @@ $fsIco.Dispose()
 $sources = @(
     (Join-Path $SrcDir "NativeWin32.cs"),
     (Join-Path $SrcDir "DriverEngine.cs"),
+    (Join-Path $SrcDir "GpuSpoofEngine.cs"),
+    (Join-Path $SrcDir "SelfUpdater.cs"),
     (Join-Path $SrcDir "MainWindow.cs"),
     (Join-Path $SrcDir "Program.cs")
 )
@@ -128,7 +130,9 @@ $refs = @(
     "$FxDir\System.Management.dll",
     "$FxDir\System.Windows.Forms.dll",
     "$FxDir\System.Drawing.dll",
-    "$FxDir\System.Web.Extensions.dll"
+    "$FxDir\System.Web.Extensions.dll",
+    "$FxDir\System.IO.Compression.dll",
+    "$FxDir\System.IO.Compression.FileSystem.dll"
 )
 
 $cscArgs = @(

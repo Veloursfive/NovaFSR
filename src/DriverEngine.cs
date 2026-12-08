@@ -184,11 +184,13 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.2.1";
+        public const string AppVersion = "1.3.0";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 10 * 1024 * 1024 };
+        private static readonly object StateLock = new object();
+        private static GuardState _inMemoryState;
 
         public static string BaseDir
         {
@@ -200,47 +202,226 @@ namespace NovaFSR
             get { return Process.GetCurrentProcess().MainModule.FileName; }
         }
 
-        public static string StateDir { get { return Path.Combine(BaseDir, "state"); } }
-        public static string BackupDir { get { return Path.Combine(BaseDir, "backups"); } }
-        public static string LogsDir { get { return Path.Combine(BaseDir, "logs"); } }
+        /// <summary>
+        /// Persistent machine-wide data root (%ProgramData%\NovaFSR) so moving/upgrading NovaFSR.exe
+        /// or cleaning temp/download folders never loses guard_state.json or original driver backups.
+        /// </summary>
+        public static string PersistentDataDir
+        {
+            get
+            {
+                try
+                {
+                    string progData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                    if (!string.IsNullOrWhiteSpace(progData))
+                        return Path.Combine(progData, AppName);
+                }
+                catch { }
+                return BaseDir;
+            }
+        }
+
+        public static string LegacyStateDir { get { return Path.Combine(BaseDir, "state"); } }
+        public static string LegacyBackupDir { get { return Path.Combine(BaseDir, "backups"); } }
+        public static string LegacyStateFile { get { return Path.Combine(LegacyStateDir, "guard_state.json"); } }
+
+        public static string StateDir { get { return Path.Combine(PersistentDataDir, "state"); } }
+        public static string BackupDir { get { return Path.Combine(PersistentDataDir, "backups"); } }
+        public static string LogsDir { get { return Path.Combine(PersistentDataDir, "logs"); } }
         public static string StateFile { get { return Path.Combine(StateDir, "guard_state.json"); } }
+        public static string StateBackupFile { get { return Path.Combine(StateDir, "guard_state.json.bak"); } }
         public static string SettingsFile { get { return Path.Combine(StateDir, "settings.json"); } }
+        public static string LegacySettingsFile { get { return Path.Combine(LegacyStateDir, "settings.json"); } }
         public static string RulesFile { get { return Path.Combine(BaseDir, "rules.json"); } }
 
-        // ==================== State & Settings ====================
-        public static GuardState LoadState()
+        // ==================== State & Settings (Dual-Location, Crash-Safe & Lock-Tolerant) ====================
+        internal static string ReadTextSharedWithRetry(string path)
         {
-            try
+            Exception lastEx = null;
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                if (File.Exists(StateFile))
+                try
                 {
-                    string raw = File.ReadAllText(StateFile, Encoding.UTF8);
-                    return Json.Deserialize<GuardState>(raw);
+                    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8))
+                    {
+                        return sr.ReadToEnd();
+                    }
+                }
+                catch (FileNotFoundException) { return null; }
+                catch (DirectoryNotFoundException) { return null; }
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                    if (attempt < 2) Thread.Sleep(120);
                 }
             }
-            catch { }
+            if (lastEx != null)
+                AppendLog("guard.log", "ReadTextSharedWithRetry failed for " + path + ": " + lastEx.Message);
             return null;
+        }
+
+        internal static void WriteTextAtomicDurable(string targetPath, string content)
+        {
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            string tmp = targetPath + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                byte[] bytes = new UTF8Encoding(false).GetBytes(content);
+                using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
+
+                Exception lastEx = null;
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(targetPath))
+                            File.Replace(tmp, targetPath, null);
+                        else
+                            File.Move(tmp, targetPath);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastEx = ex;
+                        if (attempt < 2) Thread.Sleep(150);
+                    }
+                }
+
+                // Fallback for filesystems/AV scanners where File.Replace fails transiently
+                try
+                {
+                    File.Copy(tmp, targetPath, true);
+                    return;
+                }
+                catch
+                {
+                    if (lastEx != null) throw lastEx;
+                    throw;
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        private static GuardState TryLoadStateFromFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return null;
+            try
+            {
+                string raw = ReadTextSharedWithRetry(path);
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                var s = Json.Deserialize<GuardState>(raw);
+                if (s != null && !string.IsNullOrWhiteSpace(s.TargetPath))
+                    return s;
+            }
+            catch (Exception ex)
+            {
+                AppendLog("guard.log", "LoadState parse failed (" + path + "): " + ex.Message);
+            }
+            return null;
+        }
+
+        public static GuardState LoadState()
+        {
+            lock (StateLock)
+            {
+                string[] candidates = new[]
+                {
+                    StateFile,
+                    StateBackupFile,
+                    LegacyStateFile,
+                    LegacyStateFile + ".bak"
+                };
+
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string path in candidates)
+                {
+                    if (string.IsNullOrWhiteSpace(path)) continue;
+                    string full;
+                    try { full = Path.GetFullPath(path); } catch { full = path; }
+                    if (!seen.Add(full)) continue;
+
+                    var loaded = TryLoadStateFromFile(full);
+                    if (loaded != null)
+                    {
+                        _inMemoryState = loaded;
+                        // Self-heal primary ProgramData state if loaded from .bak or legacy directory
+                        if (!string.Equals(full, Path.GetFullPath(StateFile), StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { SaveState(loaded); } catch { }
+                        }
+                        return loaded;
+                    }
+                }
+
+                if (_inMemoryState != null && !string.IsNullOrWhiteSpace(_inMemoryState.TargetPath))
+                {
+                    AppendLog("guard.log", "LoadState recovered from in-memory snapshot after disk state vanished.");
+                    try { SaveState(_inMemoryState); } catch { }
+                    return _inMemoryState;
+                }
+
+                return null;
+            }
         }
 
         public static void SaveState(GuardState state)
         {
-            Directory.CreateDirectory(StateDir);
-            string json = Json.Serialize(state);
-            string tmp = StateFile + ".tmp";
-            File.WriteAllText(tmp, json, Encoding.UTF8);
-            if (File.Exists(StateFile))
-                File.Replace(tmp, StateFile, null);
-            else
-                File.Move(tmp, StateFile);
+            if (state == null) return;
+            lock (StateLock)
+            {
+                _inMemoryState = state;
+                string json = Json.Serialize(state);
+
+                Exception primaryEx = null;
+                try
+                {
+                    WriteTextAtomicDurable(StateFile, json);
+                    try { WriteTextAtomicDurable(StateBackupFile, json); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    primaryEx = ex;
+                    AppendLog("guard.log", "SaveState primary failed: " + ex.Message);
+                }
+
+                // Also mirror to legacy exe-local state folder when different (for portability / old backups)
+                try
+                {
+                    if (!string.Equals(Path.GetFullPath(LegacyStateFile), Path.GetFullPath(StateFile), StringComparison.OrdinalIgnoreCase))
+                    {
+                        WriteTextAtomicDurable(LegacyStateFile, json);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (primaryEx != null)
+                        throw new IOException("无法写入补丁状态文件：" + primaryEx.Message + " / " + ex.Message, ex);
+                }
+            }
         }
 
         public static UserSettings LoadSettings()
         {
-            try
+            string[] candidates = new[] { SettingsFile, LegacySettingsFile };
+            foreach (string path in candidates)
             {
-                if (File.Exists(SettingsFile))
+                try
                 {
-                    string raw = File.ReadAllText(SettingsFile, Encoding.UTF8);
+                    if (!File.Exists(path)) continue;
+                    string raw = ReadTextSharedWithRetry(path);
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
                     var s = Json.Deserialize<UserSettings>(raw);
                     if (s != null)
                     {
@@ -249,8 +430,8 @@ namespace NovaFSR
                         return s;
                     }
                 }
+                catch { }
             }
-            catch { }
             return UserSettings.CreateDefault();
         }
 
@@ -258,9 +439,8 @@ namespace NovaFSR
         {
             try
             {
-                Directory.CreateDirectory(StateDir);
                 string json = Json.Serialize(settings);
-                File.WriteAllText(SettingsFile, json, Encoding.UTF8);
+                WriteTextAtomicDurable(SettingsFile, json);
             }
             catch { }
         }
@@ -401,7 +581,7 @@ namespace NovaFSR
 
             try
             {
-                using (var cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002b10318a}"))
+                using (var cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
                 {
                     if (cls != null)
                     {
@@ -436,8 +616,17 @@ namespace NovaFSR
                 string temp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\').ToLowerInvariant();
                 if (full.StartsWith(temp + "\\") || full == temp)
                     return true;
-                if (full.Contains(@"\rar$ex") || full.Contains(@"\7zo") || full.Contains(@"\temp1_") || full.Contains(@"\bnz."))
-                    return true;
+                string[] tempHints = new[]
+                {
+                    @"\rar$ex", @"\7zo", @"\temp1_", @"\bnz.",
+                    @"\360zip", @"\haozip", @"\kuaizip", @"\bandizip",
+                    @"\wzse", @"\winzip", @"\appdata\local\temp\"
+                };
+                foreach (string h in tempHints)
+                {
+                    if (full.Contains(h))
+                        return true;
+                }
             }
             catch { }
             return false;
@@ -455,12 +644,13 @@ namespace NovaFSR
 
         private static bool DetectLikelyIntegrated(string devId, string name)
         {
-            // Heuristic by known AMD APU PCI Device ID prefixes (13xx, 14xx, 15xx, 16xx are Ryzen/Phoenix/Raphael/Strix iGPUs)
-            // Note: This is strictly an informational badge; never blocks the user from selecting any GPU!
+            // Heuristic by known AMD APU PCI Device ID prefixes (11xx/13xx/14xx/15xx/16xx/19xx are Ryzen/Phoenix/Raphael/Strix iGPUs)
             if (devId.StartsWith("DEV_15") || devId.StartsWith("DEV_16") ||
-                devId.StartsWith("DEV_13") || devId.StartsWith("DEV_14"))
+                devId.StartsWith("DEV_13") || devId.StartsWith("DEV_14") ||
+                devId.StartsWith("DEV_11") || devId.StartsWith("DEV_19"))
                 return true;
-            if (name.IndexOf("Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (name.IndexOf("Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                Regex.IsMatch(name, @"Radeon\s+(610|660|680|740|760|780|880|890)M\b", RegexOptions.IgnoreCase))
                 return true;
             return false;
         }
@@ -1066,7 +1256,20 @@ namespace NovaFSR
             // 2. Fresh scan
             var scan = ScanAmdxcffx(targetPath);
             if (scan.State == PatchScanState.Patched)
-                return OperationResult.Ok("检测到该驱动文件当前已处于补丁状态，无需重复写入。");
+            {
+                var existingState = LoadState();
+                if (existingState != null && !string.IsNullOrWhiteSpace(existingState.TargetPath) &&
+                    File.Exists(ResolveBackupPath(existingState.BackupRelPath)))
+                {
+                    return OperationResult.Ok("检测到该驱动文件当前已处于补丁状态，且本地原版备份完好，无需重复写入。");
+                }
+                string discoveredBackup = FindMatchingSignedOriginalBackup(targetPath);
+                if (!string.IsNullOrEmpty(discoveredBackup))
+                {
+                    return OperationResult.Ok("检测到该驱动文件当前已处于补丁状态，已关联到本地原版备份，游玩结束后可直接点击恢复。");
+                }
+                return OperationResult.Fail("检测到驱动文件当前已处于补丁状态，但未找到本工具的原版备份文件。请先找回原备份目录，或覆盖安装官方 AMD 驱动后再启用。");
+            }
             if (scan.State != PatchScanState.OriginalPatchable)
                 return OperationResult.Fail("无法应用补丁：" + scan.Message);
 
@@ -1076,9 +1279,9 @@ namespace NovaFSR
             string safeVer = Regex.Replace(fileVer, @"[^0-9A-Za-z._-]", "_");
             string backupFileName = string.Format("amdxcffx64.{0}.{1}.orig.dll", safeVer, origSha.Substring(0, 16));
             string backupRelPath = Path.Combine("backups", backupFileName);
-            string backupFullPath = Path.Combine(BaseDir, backupRelPath);
+            string backupFullPath = Path.Combine(BackupDir, backupFileName);
 
-            // 4. Create & verify backup before touching DriverStore
+            // 4. Create & verify backup before touching DriverStore (primary in %ProgramData%\NovaFSR\backups, mirrored to exe-local backups)
             Directory.CreateDirectory(BackupDir);
             if (!File.Exists(backupFullPath))
             {
@@ -1089,6 +1292,18 @@ namespace NovaFSR
             {
                 return OperationResult.Fail("已有备份文件的 SHA256 与当前原版驱动不一致，已停止写入以防数据损坏。");
             }
+
+            try
+            {
+                string legacyBackupFull = Path.Combine(LegacyBackupDir, backupFileName);
+                if (!string.Equals(Path.GetFullPath(legacyBackupFull), Path.GetFullPath(backupFullPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    Directory.CreateDirectory(LegacyBackupDir);
+                    if (!File.Exists(legacyBackupFull))
+                        File.Copy(backupFullPath, legacyBackupFull, false);
+                }
+            }
+            catch { }
 
             // 5. Capture exact original SDDL (Owner=TrustedInstaller/SYSTEM + original DACL)
             string origSddl;
@@ -1235,20 +1450,356 @@ namespace NovaFSR
                 state.BootTaskArmed ? "，重启自愈已就绪。" : "。"));
         }
 
-        // ==================== Restore Original Driver (Driver-Update Aware & Boot-Safe) ====================
+        // ==================== Restore Original Driver (Driver-Update Aware, Backup-Auto-Discovery & Boot-Safe) ====================
+        public static bool HasRecoverableBackupFor(AmdGpuInfo gpu)
+        {
+            if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath))
+                return false;
+
+            var state = LoadState();
+            if (state != null && !string.IsNullOrWhiteSpace(state.TargetPath))
+            {
+                string bp = ResolveBackupPath(state.BackupRelPath);
+                if (!string.IsNullOrEmpty(bp) && File.Exists(bp))
+                    return true;
+            }
+            return !string.IsNullOrEmpty(FindMatchingSignedOriginalBackup(gpu.AmdxcffxPath));
+        }
+
+        private static string TryReadBootTaskExeDir()
+        {
+            try
+            {
+                int code;
+                string stdout, stderr;
+                RunProcess("schtasks.exe", "/Query /TN \"" + BootTaskName + "\" /XML", out code, out stdout, out stderr);
+                if (code == 0 && !string.IsNullOrWhiteSpace(stdout))
+                {
+                    var m = Regex.Match(stdout, @"<Command>\s*([^<]+?)\s*</Command>", RegexOptions.IgnoreCase);
+                    if (m.Success)
+                    {
+                        string exe = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value.Trim()).Trim('"');
+                        string dir = Path.GetDirectoryName(exe);
+                        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                            return dir;
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static List<string> CollectCandidateBackupDirs()
+        {
+            var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Action<string> addDir = d =>
+            {
+                if (string.IsNullOrWhiteSpace(d)) return;
+                try
+                {
+                    string full = Path.GetFullPath(d).TrimEnd('\\');
+                    if (seen.Add(full) && Directory.Exists(full))
+                        result.Add(full);
+                }
+                catch { }
+            };
+
+            addDir(BackupDir);
+            addDir(LegacyBackupDir);
+
+            string taskDir = TryReadBootTaskExeDir();
+            if (!string.IsNullOrEmpty(taskDir))
+                addDir(Path.Combine(taskDir, "backups"));
+
+            // Scan sibling / parent / common user directories for legacy NovaFSR folders (depth <= 2)
+            var searchRoots = new List<string>();
+            try
+            {
+                var p1 = Directory.GetParent(BaseDir);
+                if (p1 != null)
+                {
+                    searchRoots.Add(p1.FullName);
+                    if (p1.Parent != null) searchRoots.Add(p1.Parent.FullName);
+                }
+            }
+            catch { }
+
+            try { searchRoots.Add(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)); } catch { }
+            try { searchRoots.Add(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)); } catch { }
+            try
+            {
+                string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrWhiteSpace(userProfile))
+                    searchRoots.Add(Path.Combine(userProfile, "Downloads"));
+            }
+            catch { }
+
+            var visitedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string root in searchRoots)
+            {
+                if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
+                string fullRoot;
+                try { fullRoot = Path.GetFullPath(root); } catch { continue; }
+                if (!visitedRoots.Add(fullRoot)) continue;
+
+                try
+                {
+                    foreach (string sub in Directory.GetDirectories(fullRoot))
+                    {
+                        string name = Path.GetFileName(sub) ?? "";
+                        if (name.IndexOf("novafsr", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            name.IndexOf("fsr", StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+
+                        addDir(Path.Combine(sub, "backups"));
+                        try
+                        {
+                            foreach (string sub2 in Directory.GetDirectories(sub))
+                                addDir(Path.Combine(sub2, "backups"));
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+
+            return result;
+        }
+
+        private static bool IsValidSignedOriginalCandidate(string candidatePath, string targetVer, string safeVer, bool allowPlainName)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
+                    return false;
+
+                string fname = Path.GetFileName(candidatePath) ?? "";
+                string fVer = FileVersionInfo.GetVersionInfo(candidatePath).FileVersion ?? "";
+                bool verMatch = !string.IsNullOrWhiteSpace(targetVer) &&
+                    string.Equals(fVer, targetVer, StringComparison.OrdinalIgnoreCase);
+
+                if (!verMatch && !allowPlainName && !string.IsNullOrWhiteSpace(safeVer))
+                    verMatch = fname.IndexOf("." + safeVer + ".", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (!verMatch) return false;
+
+                var sig = NativeWin32.VerifyFileSignature(candidatePath);
+                if (!sig.IsValid) return false;
+
+                var sc = ScanAmdxcffx(candidatePath);
+                return sc.State == PatchScanState.OriginalPatchable;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string FindSignedOriginalInAmdInstallerCache(string targetVer, string safeVer)
+        {
+            string amdRoot = @"C:\AMD";
+            if (!Directory.Exists(amdRoot)) return "";
+
+            var found = new List<string>();
+            SearchAmdCacheRecursive(amdRoot, 0, 7, targetVer, safeVer, found);
+            if (found.Count == 0) return "";
+            return found[0];
+        }
+
+        private static void SearchAmdCacheRecursive(string dir, int depth, int maxDepth, string targetVer, string safeVer, List<string> found)
+        {
+            if (depth > maxDepth || found.Count > 0) return;
+            try
+            {
+                string direct = Path.Combine(dir, "amdxcffx64.dll");
+                if (File.Exists(direct) && IsValidSignedOriginalCandidate(direct, targetVer, safeVer, allowPlainName: true))
+                {
+                    found.Add(direct);
+                    return;
+                }
+
+                foreach (string sub in Directory.GetDirectories(dir))
+                {
+                    if (found.Count > 0) return;
+                    if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+                    SearchAmdCacheRecursive(sub, depth + 1, maxDepth, targetVer, safeVer, found);
+                }
+            }
+            catch { }
+        }
+
+        private static string FindMatchingSignedOriginalBackup(string targetDllPath)
+        {
+            if (string.IsNullOrWhiteSpace(targetDllPath) || !File.Exists(targetDllPath))
+                return "";
+
+            string targetVer = "";
+            try { targetVer = FileVersionInfo.GetVersionInfo(targetDllPath).FileVersion ?? ""; } catch { }
+            string safeVer = Regex.Replace(targetVer, @"[^0-9A-Za-z._-]", "_");
+
+            var matched = new List<string>();
+            foreach (string fullDir in CollectCandidateBackupDirs())
+            {
+                string[] files;
+                try { files = Directory.GetFiles(fullDir, "amdxcffx64.*.orig.dll"); }
+                catch { continue; }
+
+                foreach (string f in files)
+                {
+                    if (IsValidSignedOriginalCandidate(f, targetVer, safeVer, allowPlainName: false))
+                        matched.Add(f);
+                }
+            }
+
+            if (matched.Count > 0)
+            {
+                string best = matched[0];
+                DateTime bestTime = File.GetLastWriteTimeUtc(best);
+                for (int i = 1; i < matched.Count; i++)
+                {
+                    DateTime t = File.GetLastWriteTimeUtc(matched[i]);
+                    if (t > bestTime)
+                    {
+                        best = matched[i];
+                        bestTime = t;
+                    }
+                }
+                return best;
+            }
+
+            // Ultimate rescue: check C:\AMD official installer extraction cache for an exact-version WHQL-signed amdxcffx64.dll
+            return FindSignedOriginalInAmdInstallerCache(targetVer, safeVer);
+        }
+
+        public static OperationResult RestoreFromManualBackupFile(AmdGpuInfo gpu, string backupFilePath, int maxRetrySeconds = 3)
+        {
+            if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath) || !File.Exists(gpu.AmdxcffxPath))
+                return OperationResult.Fail("未定位到目标显卡的 amdxcffx64.dll。");
+            if (string.IsNullOrWhiteSpace(backupFilePath) || !File.Exists(backupFilePath))
+                return OperationResult.Fail("所选备份文件不存在。");
+            if (!NativeWin32.IsAdministrator())
+                return OperationResult.Fail("需要管理员权限才能恢复驱动文件。");
+
+            string targetPath = Path.GetFullPath(gpu.AmdxcffxPath);
+            string targetVer = "";
+            try { targetVer = FileVersionInfo.GetVersionInfo(targetPath).FileVersion ?? ""; } catch { }
+            string backupVer = "";
+            try { backupVer = FileVersionInfo.GetVersionInfo(backupFilePath).FileVersion ?? ""; } catch { }
+
+            if (!string.IsNullOrWhiteSpace(targetVer) && !string.Equals(targetVer, backupVer, StringComparison.OrdinalIgnoreCase))
+            {
+                return OperationResult.Fail(string.Format("所选文件版本不匹配（当前驱动为 v{0}，所选文件为 v{1}），为防驱动异常已拒绝写回。", targetVer, backupVer));
+            }
+
+            var sig = NativeWin32.VerifyFileSignature(backupFilePath);
+            if (!sig.IsValid)
+                return OperationResult.Fail("所选文件未通过官方数字签名校验（" + sig.StatusText + "），已拒绝写回。");
+
+            var sc = ScanAmdxcffx(backupFilePath);
+            if (sc.State != PatchScanState.OriginalPatchable)
+                return OperationResult.Fail("所选文件并非未修改的官方原版 amdxcffx64.dll，已拒绝写回。");
+
+            return ExecuteFallbackRestoreWithBackup("guard.log", targetPath, backupFilePath, maxRetrySeconds, "手动指定原版备份");
+        }
+
+        private static OperationResult ExecuteFallbackRestoreWithBackup(string logName, string targetPath, string backupFull, int maxRetrySeconds, string sourceLabel)
+        {
+            string fallbackSddl = "";
+            try { fallbackSddl = NativeWin32.CaptureFileSddl(targetPath); } catch { }
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(Math.Max(0, maxRetrySeconds));
+            List<LockingProcessInfo> locks = NativeWin32.GetLockingProcesses(targetPath);
+            while (locks.Count > 0 && DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(500);
+                locks = NativeWin32.GetLockingProcesses(targetPath);
+            }
+            if (locks.Count > 0)
+            {
+                AppendLog(logName, "Fallback restore blocked by locking processes: " + locks.Count);
+                return OperationResult.Fail("驱动文件仍被占用，暂时无法写回原版，请关闭占用进程后重试。", locks);
+            }
+
+            string expectedSha = ComputeSha256(backupFull);
+            try
+            {
+                RestoreFileBytesAndSddl(targetPath, backupFull, fallbackSddl);
+            }
+            catch (Exception ex)
+            {
+                AppendLog(logName, "Fallback restore failed: " + ex.Message);
+                return OperationResult.Fail("通过原版备份恢复文件失败：" + ex.Message, NativeWin32.GetLockingProcesses(targetPath));
+            }
+
+            string restoredSha = ComputeSha256(targetPath);
+            if (!string.Equals(restoredSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                AppendLog(logName, "Fallback post-restore SHA256 mismatch!");
+                return OperationResult.Fail("恢复后 SHA256 校验失败，请检查文件状态或重装官方驱动。");
+            }
+
+            var restoredSig = NativeWin32.VerifyFileSignature(targetPath);
+            DisarmBootRecoveryTask();
+            string msg = restoredSig.IsValid
+                ? "已通过" + sourceLabel + "恢复官方原版驱动（SHA256 与 WHQL 数字签名双重校验通过）。"
+                : "已通过" + sourceLabel + "恢复原版字节（SHA256 校验通过；签名状态：" + restoredSig.StatusText + "）。";
+            AppendLog(logName, "Fallback restore SUCCESS (" + sourceLabel + "): " + msg);
+            return OperationResult.Ok(msg);
+        }
+
+        private static OperationResult TryRestoreFromDiscoveredBackup(string logName, List<AmdGpuInfo> activeGpus, int maxRetrySeconds)
+        {
+            AmdGpuInfo patchedGpu = null;
+            foreach (var g in activeGpus)
+            {
+                if (g.Scan != null && g.Scan.State == PatchScanState.Patched && !string.IsNullOrWhiteSpace(g.AmdxcffxPath))
+                {
+                    patchedGpu = g;
+                    break;
+                }
+            }
+
+            if (patchedGpu == null)
+            {
+                DisarmBootRecoveryTask();
+                return OperationResult.Ok("当前驱动文件已是官方原版，无需恢复（已清理残留保护状态）。");
+            }
+
+            string targetPath = Path.GetFullPath(patchedGpu.AmdxcffxPath);
+            string backupFull = FindMatchingSignedOriginalBackup(targetPath);
+            if (string.IsNullOrEmpty(backupFull) || !File.Exists(backupFull))
+            {
+                // IMPORTANT: Do NOT disarm boot task while driver is still patched!
+                AppendLog(logName, "Restore failed: guard_state.json missing AND no matching signed original backup found for " + targetPath);
+                return OperationResult.Fail(
+                    "未找到本工具的补丁记录（guard_state.json）与原版备份文件。\n\n" +
+                    "常见原因：曾在压缩包内直接运行、删除了旧版文件夹，或原版备份目录被清理。\n\n" +
+                    "解决方法：\n" +
+                    "1. 若电脑中仍保留旧版原备份文件（amdxcffx64.*.orig.dll），可手动选择它恢复；\n" +
+                    "2. 若已彻底删除备份，请重新运行一次 AMD 官方驱动安装包覆盖安装即可恢复原版。");
+            }
+
+            AppendLog(logName, "guard_state.json missing, auto-discovered signed original backup: " + backupFull);
+            string label = backupFull.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
+                ? "本机 C:\\AMD 官方安装缓存"
+                : "本地原版备份";
+            return ExecuteFallbackRestoreWithBackup(logName, targetPath, backupFull, maxRetrySeconds, label);
+        }
+
         public static OperationResult RestoreOriginal(bool isBootRecover, int maxRetrySeconds = 0)
         {
             string logName = isBootRecover ? "boot_recover.log" : "guard.log";
             var state = LoadState();
+            var activeGpus = DiscoverAmdGpus();
 
             if (state == null || string.IsNullOrWhiteSpace(state.TargetPath))
             {
-                DisarmBootRecoveryTask();
-                return OperationResult.Fail("未找到本工具生成的补丁记录，无需或无法自动恢复。");
+                return TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds);
             }
 
             // Check if the user updated their AMD driver to a newer DriverStore directory!
-            var activeGpus = DiscoverAmdGpus();
             AmdGpuInfo matchedActive = null;
             foreach (var g in activeGpus)
             {
@@ -1292,6 +1843,11 @@ namespace NovaFSR
                 SaveState(state);
                 DisarmBootRecoveryTask();
                 return OperationResult.Ok("检测到显卡驱动已更新至新版本（" + matchedActive.ShownDriverVersion + "），当前新版驱动为官方原版且数字签名有效，已安全保留新驱动并清理旧状态。");
+            }
+
+            if (driverUpdated && matchedActive.Scan != null && matchedActive.Scan.State == PatchScanState.Patched)
+            {
+                return TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds);
             }
 
             string targetPath = state.TargetPath;
@@ -1426,10 +1982,22 @@ namespace NovaFSR
             if (string.IsNullOrWhiteSpace(relOrAbs)) return "";
             if (Path.IsPathRooted(relOrAbs) && File.Exists(relOrAbs))
                 return relOrAbs;
-            string byRel = Path.Combine(BaseDir, relOrAbs);
-            if (File.Exists(byRel))
-                return byRel;
-            return Path.Combine(BackupDir, Path.GetFileName(relOrAbs));
+
+            string fileName = Path.GetFileName(relOrAbs);
+            string[] candidates = new[]
+            {
+                Path.Combine(BackupDir, fileName),
+                Path.Combine(PersistentDataDir, relOrAbs),
+                Path.Combine(BaseDir, relOrAbs),
+                Path.Combine(LegacyBackupDir, fileName)
+            };
+
+            foreach (string c in candidates)
+            {
+                if (!string.IsNullOrWhiteSpace(c) && File.Exists(c))
+                    return c;
+            }
+            return Path.Combine(BackupDir, fileName);
         }
 
         // ==================== Windows Driver Auto-Update Guard ====================
@@ -1655,6 +2223,61 @@ namespace NovaFSR
             {
                 return OperationResult.Fail("修改 TdrDelay 失败：" + ex.Message);
             }
+        }
+
+        // ==================== Diagnostics Export ====================
+        public static string BuildDiagnosticReport(List<AmdGpuInfo> cachedGpus = null)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("=== NovaFSR Diagnostic Report ===");
+            sb.AppendLine("Version: v" + AppVersion + " | Time: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("OS: " + Environment.OSVersion + " | 64Bit: " + Environment.Is64BitOperatingSystem + " | Admin: " + NativeWin32.IsAdministrator());
+            sb.AppendLine("ExePath: " + ExePath);
+            sb.AppendLine("PersistentDataDir: " + PersistentDataDir);
+            sb.AppendLine("BootTaskArmed: " + IsBootRecoveryTaskArmed() + " | TdrDelay: " + GetTdrDelaySeconds() + "s | WuBlocked: " + CheckDriverAutoUpdateStatus().WuDriverUpdatesBlocked);
+
+            var state = LoadState();
+            sb.AppendLine("GuardState: " + (state == null ? "NONE" : string.Format("Pending={0}, Target={1}, Backup={2}, PatchedAt={3}",
+                state.PendingRecovery, state.TargetPath, state.BackupRelPath, state.PatchedAtUtc)));
+
+            var spoofRec = GpuSpoofEngine.LoadSpoofRecord();
+            sb.AppendLine("GpuSpoofRecord: " + (spoofRec == null ? "NONE" : string.Format("{0} -> {1} ({2})",
+                spoofRec.OriginalInfName, spoofRec.SpoofedName, spoofRec.PnpDeviceId)));
+
+            var gpus = cachedGpus ?? DiscoverAmdGpus();
+            sb.AppendLine("AMD GPUs (" + gpus.Count + "):");
+            foreach (var g in gpus)
+            {
+                var sp = GpuSpoofEngine.InspectGpu(g);
+                sb.AppendLine("  - Display: " + g.DisplayName + " | OrigHW: " + (sp.OriginalHardwareName ?? "?") + " | SpoofState: " + sp.State);
+                sb.AppendLine("    PNP: " + g.PnpDeviceId + " | iGPU=" + g.IsLikelyIntegrated + " | Status=" + g.Status + " | Driver=" + g.ShownDriverVersion + " (" + g.DriverVersion + ")");
+                sb.AppendLine("    DLL: " + g.AmdxcffxPath + " | v" + g.FileVersion + " | SHA256=" + (string.IsNullOrEmpty(g.Sha256) ? "NONE" : g.Sha256.Substring(0, Math.Min(16, g.Sha256.Length))));
+                sb.AppendLine("    Sig: Valid=" + (g.Signature != null && g.Signature.IsValid) + " (" + (g.Signature != null ? g.Signature.StatusText : "") + ")");
+                sb.AppendLine("    Scan: " + (g.Scan != null ? (g.Scan.State + " | " + g.Scan.Message) : "null"));
+                if (g.Scan != null && g.Scan.CrashFix != null)
+                    sb.AppendLine("    CrashFix: Avail=" + g.Scan.CrashFix.Available + " | Patched=" + g.Scan.CrashFix.AlreadyPatched);
+            }
+
+            AppendRecentLogTail(sb, "guard.log", 25);
+            AppendRecentLogTail(sb, "boot_recover.log", 15);
+            return sb.ToString();
+        }
+
+        private static void AppendRecentLogTail(StringBuilder sb, string fileName, int maxLines)
+        {
+            string path = Path.Combine(LogsDir, fileName);
+            if (!File.Exists(path)) return;
+            try
+            {
+                string raw = ReadTextSharedWithRetry(path);
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string[] lines = raw.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                int start = Math.Max(0, lines.Length - maxLines);
+                sb.AppendLine("--- " + fileName + " (last " + (lines.Length - start) + ") ---");
+                for (int i = start; i < lines.Length; i++)
+                    sb.AppendLine(lines[i]);
+            }
+            catch { }
         }
     }
 }

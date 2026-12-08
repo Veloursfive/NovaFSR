@@ -9,14 +9,15 @@ using System.Windows;
 [assembly: AssemblyCompany("时一Five")]
 [assembly: AssemblyProduct("NovaFSR")]
 [assembly: AssemblyCopyright("Copyright © 2026 时一Five")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace NovaFSR
 {
     public static class Program
     {
         private const string SingleInstanceMutexName = @"Global\NovaFSR_SingleInstance_ShiyiFive_V1";
+        internal const string ActivateEventName = @"Global\NovaFSR_ActivateEvent_ShiyiFive_V1";
 
         [STAThread]
         public static int Main(string[] args)
@@ -35,12 +36,23 @@ namespace NovaFSR
             {
                 if (!createdNew)
                 {
-                    MessageBox.Show(
-                        "NovaFSR 已经在运行中。",
-                        "NovaFSR (by 时一Five)",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
-                    return 0;
+                    try
+                    {
+                        using (var ev = EventWaitHandle.OpenExisting(ActivateEventName))
+                        {
+                            ev.Set();
+                            return 0;
+                        }
+                    }
+                    catch
+                    {
+                        MessageBox.Show(
+                            "NovaFSR 已经在运行中。",
+                            "NovaFSR (by 时一Five)",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                        return 0;
+                    }
                 }
 
                 var app = new Application();
@@ -55,7 +67,13 @@ namespace NovaFSR
         {
             DriverEngine.AppendLog("boot_recover.log", "=== Boot self-heal recovery triggered ===");
             var res = DriverEngine.RestoreOriginal(isBootRecover: true, maxRetrySeconds: 20);
-            DriverEngine.AppendLog("boot_recover.log", string.Format("Result: Success={0}, Msg={1}", res.Success, res.Message));
+            DriverEngine.AppendLog("boot_recover.log", string.Format("Driver restore: Success={0}, Msg={1}", res.Success, res.Message));
+
+            if (GpuSpoofEngine.LoadSpoofRecord() != null)
+            {
+                var spoofRes = GpuSpoofEngine.RestoreSpoof(isBootRecover: true);
+                DriverEngine.AppendLog("boot_recover.log", string.Format("GPU spoof restore: Success={0}, Msg={1}", spoofRes.Success, spoofRes.Message));
+            }
             return res.Success ? 0 : 1;
         }
 
@@ -67,6 +85,7 @@ namespace NovaFSR
             AttachConsole(-1);
             try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { }
             Console.WriteLine("NovaFSR v" + DriverEngine.AppVersion + " | Author: " + DriverEngine.AuthorName);
+            Console.WriteLine("DataDir: " + DriverEngine.PersistentDataDir);
             Console.WriteLine("IsAdmin: " + NativeWin32.IsAdministrator());
             Console.WriteLine("BootTaskArmed: " + DriverEngine.IsBootRecoveryTaskArmed());
             Console.WriteLine("TdrDelaySeconds: " + DriverEngine.GetTdrDelaySeconds());
@@ -91,6 +110,8 @@ namespace NovaFSR
                 if (g.Scan != null && g.Scan.CrashFix != null)
                     Console.WriteLine("    DeltaForceCrashFix: Avail=" + g.Scan.CrashFix.Available +
                         " | Patched=" + g.Scan.CrashFix.AlreadyPatched + " | " + g.Scan.CrashFix.StatusSummary);
+                var sp = GpuSpoofEngine.InspectGpu(g);
+                Console.WriteLine("    GpuSpoof: State=" + sp.State + " | Orig=" + sp.OriginalHardwareName + " | " + sp.Summary);
             }
             return 0;
         }

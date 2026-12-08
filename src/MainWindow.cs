@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -11,6 +13,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
 namespace NovaFSR
@@ -49,11 +52,24 @@ namespace NovaFSR
         // State
         private List<AmdGpuInfo> _gpus = new List<AmdGpuInfo>();
         private AmdGpuInfo _selectedGpu;
+        private GpuSpoofStatus _spoofStatus;
+        private bool _hasRecoverableBackup;
+        private UpdateCheckResult _cachedUpdate;
         private UserSettings _settings;
         private int _busyDepth;
         private bool _isBusy { get { return _busyDepth > 0; } }
+        private bool _allowDirectExit;
+        private bool _suppressGpuComboEvent;
+        private bool _seenGameRunning;
+        private bool _notifiedGameExit;
+
+        private Forms.NotifyIcon _trayIcon;
+        private DispatcherTimer _gameWatchTimer;
+        private EventWaitHandle _activateEvent;
+        private RegisteredWaitHandle _activateWaitReg;
 
         // Controls
+        private Button _btnCheckUpdate;
         private Border _recoveryBanner;
         private TextBlock _recoveryBannerText;
 
@@ -78,6 +94,13 @@ namespace NovaFSR
         private TextBlock _txtWuStatus;
         private Button _btnToggleWu;
 
+        private Border _spoofPill;
+        private TextBlock _spoofPillText;
+        private TextBlock _txtSpoofInfo;
+        private Button _btnSpoofApply;
+        private Button _btnSpoofRestore;
+        private Button _btnRestartGpu;
+
         private TextBlock _txtDiagHint;
         private StackPanel _diagResultPanel;
         private TextBox _txtLog;
@@ -95,9 +118,9 @@ namespace NovaFSR
 
             Title = "NovaFSR";
             Width = 860;
-            Height = 720;
+            Height = 780;
             MinWidth = 780;
-            MinHeight = 640;
+            MinHeight = 680;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             FontFamily = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI");
             Background = _bgCanvas;
@@ -106,10 +129,13 @@ namespace NovaFSR
 
             SourceInitialized += OnSourceInitialized;
             Loaded += OnLoaded;
+            Closing += OnWindowClosing;
+            Closed += OnWindowClosed;
             DragOver += OnWindowDragOver;
             Drop += OnWindowDrop;
 
             BuildUi();
+            InitTrayAndGameWatcher();
         }
 
         private static SolidColorBrush BrushHex(string hex)
@@ -210,11 +236,16 @@ namespace NovaFSR
                 catch { }
             };
 
+            _btnCheckUpdate = CreateSubtleButton("检查更新", 84, 30);
+            _btnCheckUpdate.Margin = new Thickness(0, 0, 8, 0);
+            _btnCheckUpdate.Click += async (s, e) => await CheckAndShowUpdateAsync(silent: false);
+
             var btnDisclaimer = CreateSubtleButton("风险说明", 84, 30);
             btnDisclaimer.Click += (s, e) => ShowRiskDisclaimerModal(forceChoice: false);
 
             navBtns.Children.Add(btnRefresh);
             navBtns.Children.Add(btnBackups);
+            navBtns.Children.Add(_btnCheckUpdate);
             navBtns.Children.Add(btnDisclaimer);
             Grid.SetColumn(navBtns, 1);
             headerGrid.Children.Add(navBtns);
@@ -299,6 +330,9 @@ namespace NovaFSR
             twoCol.Children.Add(rightCard);
 
             content.Children.Add(twoCol);
+
+            // 2.45 Compact GPU Model Spoof Strip (RX 560)
+            content.Children.Add(BuildGpuSpoofCard());
 
             // 2.5 Compact Log Console
             content.Children.Add(BuildLogCard());
@@ -564,15 +598,23 @@ namespace NovaFSR
 
             _cmbGpu = CreateSteamComboBox();
             _cmbGpu.Margin = new Thickness(0, 10, 0, 8);
-            _cmbGpu.SelectionChanged += (s, e) =>
+            _cmbGpu.SelectionChanged += async (s, e) =>
             {
+                if (_suppressGpuComboEvent) return;
                 var g = _cmbGpu.SelectedItem as AmdGpuInfo;
                 if (g != null)
                 {
                     _selectedGpu = g;
                     _settings.SelectedPnpDeviceId = g.PnpDeviceId;
                     DriverEngine.SaveSettings(_settings);
+                    var spoofSt = await Task.Run(() => GpuSpoofEngine.InspectGpu(g));
+                    bool isGPatched = g.Scan != null && g.Scan.State == PatchScanState.Patched;
+                    bool hasBk = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(g));
+                    if (!ReferenceEquals(_selectedGpu, g)) return;
+                    _spoofStatus = spoofSt;
+                    _hasRecoverableBackup = hasBk;
                     UpdateHeroUi();
+                    UpdateSpoofUi();
                 }
             };
             sp.Children.Add(_cmbGpu);
@@ -688,23 +730,121 @@ namespace NovaFSR
             return card;
         }
 
+        private Border BuildGpuSpoofCard()
+        {
+            var card = CreateSteamCard();
+            card.Padding = new Thickness(16, 11, 16, 11);
+            card.Margin = new Thickness(0, 0, 0, 12);
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+            var head = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            head.Children.Add(new TextBlock
+            {
+                Text = "显卡型号伪装（AMD 独显）",
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _textPrimary,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            _spoofPill = new Border
+            {
+                Background = _bgInner,
+                CornerRadius = new CornerRadius(3),
+                Padding = new Thickness(7, 2, 7, 2),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _spoofPillText = new TextBlock
+            {
+                Text = "检测中",
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _textSecondary
+            };
+            _spoofPill.Child = _spoofPillText;
+            head.Children.Add(_spoofPill);
+            left.Children.Add(head);
+
+            _txtSpoofInfo = new TextBlock
+            {
+                Text = "正在读取独显硬件原型号...",
+                FontSize = 11.5,
+                Foreground = _textSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+            left.Children.Add(_txtSpoofInfo);
+            grid.Children.Add(left);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _btnSpoofApply = CreateGradientButton("改为 RX 560", 104, 30, _steamBlueGrad, _steamBlueHover);
+            _btnSpoofApply.Margin = new Thickness(0, 0, 8, 0);
+            _btnSpoofApply.Click += async (s, e) => await ExecuteApplySpoofAsync();
+
+            _btnSpoofRestore = CreateGradientButton("还原型号", 96, 30, _steamGreenGrad, _steamGreenHover);
+            _btnSpoofRestore.Margin = new Thickness(0, 0, 8, 0);
+            _btnSpoofRestore.Visibility = Visibility.Collapsed;
+            _btnSpoofRestore.Click += async (s, e) => await ExecuteRestoreSpoofAsync();
+
+            _btnRestartGpu = CreateSubtleButton("重启显卡驱动", 104, 30);
+            _btnRestartGpu.Click += async (s, e) => await ExecuteRestartGpuAsync();
+
+            btns.Children.Add(_btnSpoofApply);
+            btns.Children.Add(_btnSpoofRestore);
+            btns.Children.Add(_btnRestartGpu);
+            Grid.SetColumn(btns, 1);
+            grid.Children.Add(btns);
+
+            card.Child = grid;
+            return card;
+        }
+
         private Border BuildLogCard()
         {
             var card = CreateSteamCard();
             card.Padding = new Thickness(14, 10, 14, 12);
             var sp = new StackPanel();
-            sp.Children.Add(new TextBlock
+            var logHead = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            logHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            logHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            logHead.Children.Add(new TextBlock
             {
                 Text = "运行日志",
                 FontSize = 12.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = _textSecondary,
-                Margin = new Thickness(0, 0, 0, 6)
+                VerticalAlignment = VerticalAlignment.Center
             });
+            var btnDiag = CreateSubtleButton("复制诊断信息", 98, 24);
+            btnDiag.FontSize = 11.5;
+            btnDiag.Click += async (s, e) =>
+            {
+                try
+                {
+                    string report = await Task.Run(() => DriverEngine.BuildDiagnosticReport(_gpus));
+                    Clipboard.SetText(report);
+                    btnDiag.Content = "已复制 ✓";
+                    Log("已复制完整诊断信息到剪贴板，可直接发群排查。");
+                    await Task.Delay(1600);
+                    btnDiag.Content = "复制诊断信息";
+                }
+                catch (Exception ex)
+                {
+                    Log("复制诊断信息失败：" + ex.Message);
+                }
+            };
+            Grid.SetColumn(btnDiag, 1);
+            logHead.Children.Add(btnDiag);
+            sp.Children.Add(logHead);
             _txtLog = new TextBox
             {
                 IsReadOnly = true,
-                Height = 92,
+                Height = 86,
                 Padding = new Thickness(8, 6, 8, 6),
                 FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
                 FontSize = 11.5,
@@ -1087,6 +1227,7 @@ namespace NovaFSR
             bool? res = dlg.ShowDialog();
             if (forceChoice && res != true)
             {
+                _allowDirectExit = true;
                 Close();
             }
         }
@@ -1094,6 +1235,8 @@ namespace NovaFSR
         // ==================== Lifecycle & Actions ====================
         private async void OnLoaded(object sender, RoutedEventArgs e)
         {
+            SelfUpdater.CleanupOldExecutable();
+
             if (DriverEngine.IsRunningFromTempArchive())
             {
                 MessageBox.Show(this,
@@ -1101,16 +1244,168 @@ namespace NovaFSR
                     "请先解压后运行 · NovaFSR",
                     MessageBoxButton.OK,
                     MessageBoxImage.Warning);
+                _allowDirectExit = true;
                 Close();
                 return;
             }
 
-            Log("NovaFSR v" + DriverEngine.AppVersion + " 已就绪（作者：" + DriverEngine.AuthorName + "）。");
+            Log("NovaFSR v" + DriverEngine.AppVersion + " 已就绪（作者：" + DriverEngine.AuthorName + "） · 备份目录：" + DriverEngine.BackupDir);
             await RefreshAllAsync();
 
             if (!_settings.RiskAcknowledged)
             {
                 ShowRiskDisclaimerModal(forceChoice: true);
+            }
+
+            // Silent background update check (never pops up unless user clicks)
+            var _ = CheckAndShowUpdateAsync(silent: true);
+        }
+
+        private void InitTrayAndGameWatcher()
+        {
+            try
+            {
+                _trayIcon = new Forms.NotifyIcon
+                {
+                    Text = "NovaFSR v" + DriverEngine.AppVersion,
+                    Visible = false
+                };
+                try
+                {
+                    _trayIcon.Icon = System.Drawing.Icon.ExtractAssociatedIcon(DriverEngine.ExePath);
+                }
+                catch { }
+
+                var menu = new Forms.ContextMenuStrip();
+                menu.Items.Add("打开 NovaFSR", null, (s, e) => Dispatcher.BeginInvoke(new Action(RestoreFromTray)));
+                menu.Items.Add("立即恢复原版驱动", null, (s, e) => Dispatcher.BeginInvoke(new Action(async () =>
+                {
+                    RestoreFromTray();
+                    await ExecuteRestoreAsync();
+                })));
+                menu.Items.Add(new Forms.ToolStripSeparator());
+                menu.Items.Add("退出", null, (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _allowDirectExit = true;
+                    Close();
+                })));
+                _trayIcon.ContextMenuStrip = menu;
+                _trayIcon.DoubleClick += (s, e) => Dispatcher.BeginInvoke(new Action(RestoreFromTray));
+                _trayIcon.BalloonTipClicked += (s, e) => Dispatcher.BeginInvoke(new Action(RestoreFromTray));
+            }
+            catch { }
+
+            _gameWatchTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+            _gameWatchTimer.Tick += (s, e) => PollGameExitState();
+            _gameWatchTimer.Start();
+
+            try
+            {
+                _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ActivateEventName);
+                _activateWaitReg = ThreadPool.RegisterWaitForSingleObject(
+                    _activateEvent,
+                    (state, timedOut) => Dispatcher.BeginInvoke(new Action(RestoreFromTray)),
+                    null, -1, false);
+            }
+            catch { }
+        }
+
+        private bool IsCurrentGpuPatched()
+        {
+            return _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Patched;
+        }
+
+        private void RestoreFromTray()
+        {
+            Show();
+            WindowState = WindowState.Normal;
+            Activate();
+            if (_trayIcon != null) _trayIcon.Visible = false;
+        }
+
+        private void OnWindowClosing(object sender, CancelEventArgs e)
+        {
+            if (!_allowDirectExit && IsCurrentGpuPatched() && _trayIcon != null)
+            {
+                e.Cancel = true;
+                Hide();
+                _trayIcon.Visible = true;
+                _trayIcon.ShowBalloonTip(
+                    4000,
+                    "NovaFSR 仍在托盘守护",
+                    "FSR 4 补丁当前处于生效状态，游玩结束后请双击托盘图标恢复原版驱动。",
+                    Forms.ToolTipIcon.Info);
+            }
+        }
+
+        private void OnWindowClosed(object sender, EventArgs e)
+        {
+            try
+            {
+                if (_gameWatchTimer != null) _gameWatchTimer.Stop();
+                if (_activateWaitReg != null) { _activateWaitReg.Unregister(null); _activateWaitReg = null; }
+                if (_activateEvent != null) { _activateEvent.Dispose(); _activateEvent = null; }
+                if (_trayIcon != null)
+                {
+                    _trayIcon.Visible = false;
+                    _trayIcon.Dispose();
+                    _trayIcon = null;
+                }
+            }
+            catch { }
+        }
+
+        private void PollGameExitState()
+        {
+            if (!IsCurrentGpuPatched())
+            {
+                _seenGameRunning = false;
+                _notifiedGameExit = false;
+                return;
+            }
+
+            bool runningNow = false;
+            try
+            {
+                string[] watched = new[] { "DeltaForceClient-Win64-Shipping", "DeltaForceClient" };
+                foreach (string name in watched)
+                {
+                    if (Process.GetProcessesByName(name).Length > 0)
+                    {
+                        runningNow = true;
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            if (runningNow)
+            {
+                _seenGameRunning = true;
+                _notifiedGameExit = false;
+            }
+            else if (_seenGameRunning && !_notifiedGameExit)
+            {
+                _notifiedGameExit = true;
+                _seenGameRunning = false;
+                Log("检测到游戏已退出，提醒恢复官方原版驱动。");
+                if (_trayIcon != null)
+                {
+                    bool wasVisible = _trayIcon.Visible;
+                    _trayIcon.Visible = true;
+                    _trayIcon.ShowBalloonTip(
+                        5000,
+                        "游戏已退出 · NovaFSR 提醒",
+                        "点击此处返回 NovaFSR 一键恢复官方原版驱动。",
+                        Forms.ToolTipIcon.Warning);
+                    if (!wasVisible && IsVisible)
+                    {
+                        Task.Delay(6000).ContinueWith(_ => Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            if (_trayIcon != null && IsVisible) _trayIcon.Visible = false;
+                        })));
+                    }
+                }
             }
         }
 
@@ -1124,17 +1419,29 @@ namespace NovaFSR
                 int tdr = await Task.Run(() => DriverEngine.GetTdrDelaySeconds());
 
                 _gpus = gpus;
-                _cmbGpu.ItemsSource = null;
-                _cmbGpu.ItemsSource = _gpus;
+                _suppressGpuComboEvent = true;
+                try
+                {
+                    _cmbGpu.ItemsSource = null;
+                    _cmbGpu.ItemsSource = _gpus;
 
-                AmdGpuInfo pick = null;
-                if (!string.IsNullOrEmpty(_settings.SelectedPnpDeviceId))
-                    pick = _gpus.FirstOrDefault(g => string.Equals(g.PnpDeviceId, _settings.SelectedPnpDeviceId, StringComparison.OrdinalIgnoreCase));
-                if (pick == null && _gpus.Count > 0)
-                    pick = _gpus[0];
+                    AmdGpuInfo pick = null;
+                    if (!string.IsNullOrEmpty(_settings.SelectedPnpDeviceId))
+                        pick = _gpus.FirstOrDefault(g => string.Equals(g.PnpDeviceId, _settings.SelectedPnpDeviceId, StringComparison.OrdinalIgnoreCase));
+                    if (pick == null && _gpus.Count > 0)
+                        pick = _gpus[0];
 
-                _selectedGpu = pick;
-                if (pick != null) _cmbGpu.SelectedItem = pick;
+                    _selectedGpu = pick;
+                    if (pick != null) _cmbGpu.SelectedItem = pick;
+                }
+                finally
+                {
+                    _suppressGpuComboEvent = false;
+                }
+
+                bool isSelPatched = _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Patched;
+                _hasRecoverableBackup = isSelPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(_selectedGpu));
+                _spoofStatus = _selectedGpu != null ? await Task.Run(() => GpuSpoofEngine.InspectGpu(_selectedGpu)) : null;
 
                 _txtWuStatus.Text = wu.WuDriverUpdatesBlocked
                     ? "Win 自动更新驱动：已拦截"
@@ -1149,6 +1456,7 @@ namespace NovaFSR
                 _btnToggleTdr.Tag = tdrExtended;
 
                 UpdateHeroUi();
+                UpdateSpoofUi();
                 Log(string.Format("环境刷新完成：检测到 {0} 张 AMD 显卡。", _gpus.Count));
             }
             catch (Exception ex)
@@ -1159,6 +1467,381 @@ namespace NovaFSR
             {
                 SetBusy(false);
             }
+        }
+
+        private void UpdateSpoofUi()
+        {
+            if (_spoofPill == null || _txtSpoofInfo == null) return;
+
+            var st = _spoofStatus;
+            if (st == null)
+            {
+                _spoofPill.Background = _redBg;
+                _spoofPillText.Foreground = _redFg;
+                _spoofPillText.Text = "未检测到";
+                _txtSpoofInfo.Text = "未检测到可修改的 AMD 独立显卡";
+                _txtSpoofInfo.Foreground = _textSecondary;
+                _btnSpoofApply.Visibility = Visibility.Visible;
+                _btnSpoofApply.IsEnabled = false;
+                _btnSpoofRestore.Visibility = Visibility.Collapsed;
+                _btnRestartGpu.IsEnabled = false;
+                return;
+            }
+
+            _txtSpoofInfo.Text = st.Summary;
+            _btnRestartGpu.IsEnabled = !_isBusy && st.State != GpuSpoofState.Unsupported;
+
+            switch (st.State)
+            {
+                case GpuSpoofState.Original:
+                    _spoofPill.Background = _greenBg;
+                    _spoofPillText.Foreground = _greenFg;
+                    _spoofPillText.Text = "原版";
+                    _txtSpoofInfo.Foreground = _textSecondary;
+                    _btnSpoofApply.Visibility = Visibility.Visible;
+                    _btnSpoofApply.IsEnabled = !_isBusy && st.CanSpoof;
+                    _btnSpoofRestore.Visibility = Visibility.Collapsed;
+                    break;
+
+                case GpuSpoofState.SpoofedByNovaFsr:
+                    _spoofPill.Background = _amberBg;
+                    _spoofPillText.Foreground = _amberFg;
+                    _spoofPillText.Text = "已改为 RX 560";
+                    _txtSpoofInfo.Foreground = _amberFg;
+                    _btnSpoofApply.Visibility = Visibility.Collapsed;
+                    _btnSpoofRestore.Visibility = Visibility.Visible;
+                    _btnSpoofRestore.IsEnabled = !_isBusy && st.CanRestore;
+                    break;
+
+                case GpuSpoofState.ModifiedExternally:
+                    _spoofPill.Background = _redBg;
+                    _spoofPillText.Foreground = _redFg;
+                    _spoofPillText.Text = "外部已修改";
+                    _txtSpoofInfo.Foreground = _amberFg;
+                    _btnSpoofApply.Visibility = Visibility.Visible;
+                    _btnSpoofApply.IsEnabled = false;
+                    _btnSpoofRestore.Visibility = Visibility.Collapsed;
+                    break;
+
+                default:
+                    _spoofPill.Background = _bgInner;
+                    _spoofPillText.Foreground = _textMuted;
+                    _spoofPillText.Text = "已跳过";
+                    _txtSpoofInfo.Foreground = _textMuted;
+                    _btnSpoofApply.Visibility = Visibility.Visible;
+                    _btnSpoofApply.IsEnabled = false;
+                    _btnSpoofRestore.Visibility = Visibility.Collapsed;
+                    break;
+            }
+        }
+
+        private async Task ExecuteApplySpoofAsync()
+        {
+            if (_selectedGpu == null) return;
+            var st = _spoofStatus;
+            if (st != null && st.State == GpuSpoofState.ModifiedExternally)
+            {
+                MessageBox.Show(this, st.Summary, "显卡型号修改 · 提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string hwName = st != null && !string.IsNullOrWhiteSpace(st.OriginalHardwareName) ? st.OriginalHardwareName : _selectedGpu.DisplayName;
+            var confirm = MessageBox.Show(this,
+                string.Format("将把当前独显「{0}」修改为「{1}」。\n\n仅修改所选 AMD 独显，不会影响核显或虚拟显卡。是否继续？",
+                    hwName, GpuSpoofEngine.DefaultSpoofTargetName),
+                "确认修改显卡型号 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            SetBusy(true);
+            try
+            {
+                var gpu = _selectedGpu;
+                var res = await Task.Run(() => GpuSpoofEngine.ApplySpoof(gpu, GpuSpoofEngine.DefaultSpoofTargetName));
+                Log(res.Message.Replace("\n", " "));
+                if (!res.Success)
+                {
+                    MessageBox.Show(this, res.Message, "修改失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                else
+                {
+                    var restartAsk = MessageBox.Show(this,
+                        res.Message + "\n\n是否现在立即重启显卡驱动使修改生效？（屏幕将短暂闪黑 1~3 秒，无需重启电脑）",
+                        "修改成功 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Information);
+                    if (restartAsk == MessageBoxResult.Yes)
+                    {
+                        await ExecuteRestartGpuCoreAsync(gpu.PnpDeviceId);
+                    }
+                }
+                await RefreshAllAsync();
+            }
+            finally
+            {
+                SetBusy(false);
+                UpdateSpoofUi();
+            }
+        }
+
+        private async Task ExecuteRestoreSpoofAsync()
+        {
+            SetBusy(true);
+            try
+            {
+                var rec = GpuSpoofEngine.LoadSpoofRecord();
+                string pnpId = (rec != null && !string.IsNullOrWhiteSpace(rec.PnpDeviceId))
+                    ? rec.PnpDeviceId
+                    : (_selectedGpu != null ? _selectedGpu.PnpDeviceId : "");
+                var res = await Task.Run(() => GpuSpoofEngine.RestoreSpoof(isBootRecover: false));
+                Log(res.Message.Replace("\n", " "));
+                if (!res.Success)
+                {
+                    MessageBox.Show(this, res.Message, "还原失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                else
+                {
+                    var restartAsk = MessageBox.Show(this,
+                        res.Message + "\n\n是否现在立即重启显卡驱动刷新型号显示？",
+                        "还原成功 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Information);
+                    if (restartAsk == MessageBoxResult.Yes && !string.IsNullOrEmpty(pnpId))
+                    {
+                        await ExecuteRestartGpuCoreAsync(pnpId);
+                    }
+                }
+                await RefreshAllAsync();
+            }
+            finally
+            {
+                SetBusy(false);
+                UpdateSpoofUi();
+            }
+        }
+
+        private async Task ExecuteRestartGpuAsync()
+        {
+            if (_selectedGpu == null) return;
+            var ask = MessageBox.Show(this,
+                "即将重载选中的 AMD 独显驱动以使型号修改生效，屏幕会闪黑 1~3 秒（建议先保存游戏或重要画面）。\n\n是否继续？",
+                "重启显卡驱动 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (ask != MessageBoxResult.Yes) return;
+
+            SetBusy(true);
+            try
+            {
+                await ExecuteRestartGpuCoreAsync(_selectedGpu.PnpDeviceId);
+                await RefreshAllAsync();
+            }
+            finally
+            {
+                SetBusy(false);
+                UpdateSpoofUi();
+            }
+        }
+
+        private async Task ExecuteRestartGpuCoreAsync(string pnpDeviceId)
+        {
+            Log("正在重载 AMD 独显驱动...");
+            var res = await Task.Run(() => GpuSpoofEngine.RestartGpuDriver(pnpDeviceId));
+            Log(res.Message);
+            if (!res.Success || res.Message.Contains("重启电脑"))
+            {
+                string extraWarn = IsCurrentGpuPatched() && DriverEngine.IsBootRecoveryTaskArmed()
+                    ? "\n\n提示：当前 FSR 4 补丁处于开启状态，重启电脑会触发开机自愈自动还原补丁。"
+                    : "";
+                var rb = MessageBox.Show(this,
+                    res.Message + extraWarn + "\n\n是否立即重启电脑？",
+                    "显卡驱动重载提示 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                if (rb == MessageBoxResult.Yes)
+                {
+                    GpuSpoofEngine.RebootComputer();
+                }
+            }
+        }
+
+        // ==================== One-Click Client Upgrade ====================
+        private async Task CheckAndShowUpdateAsync(bool silent)
+        {
+            if (!silent)
+            {
+                _btnCheckUpdate.IsEnabled = false;
+                _btnCheckUpdate.Content = "检查中...";
+            }
+
+            try
+            {
+                var info = await Task.Run(() => SelfUpdater.CheckForUpdates());
+                if (info.Success)
+                {
+                    _cachedUpdate = info;
+                    if (info.HasUpdate)
+                    {
+                        _btnCheckUpdate.Content = "升级 v" + info.LatestVersion;
+                        _btnCheckUpdate.Foreground = _greenFg;
+                        _btnCheckUpdate.BorderBrush = _greenFg;
+                        Log("发现新版本：NovaFSR v" + info.LatestVersion + "（点击顶部按钮可一键升级）。");
+                    }
+                    else
+                    {
+                        _btnCheckUpdate.Content = "检查更新";
+                        _btnCheckUpdate.Foreground = _textPrimary;
+                        _btnCheckUpdate.BorderBrush = _borderHair;
+                    }
+                }
+
+                if (silent) return;
+
+                if (!info.Success)
+                {
+                    var open = MessageBox.Show(this,
+                        info.ErrorMessage + "\n\n是否打开 GitHub Releases 页面手动查看？",
+                        "检查更新失败 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    if (open == MessageBoxResult.Yes)
+                    {
+                        try { Process.Start(info.ReleasePageUrl); } catch { }
+                    }
+                    return;
+                }
+
+                if (!info.HasUpdate)
+                {
+                    MessageBox.Show(this,
+                        "当前已是最新版本（v" + DriverEngine.AppVersion + "）。",
+                        "检查更新 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+
+                ShowUpdateModal(info);
+            }
+            finally
+            {
+                if (!silent)
+                {
+                    _btnCheckUpdate.IsEnabled = true;
+                    if (_cachedUpdate == null || !_cachedUpdate.HasUpdate)
+                        _btnCheckUpdate.Content = "检查更新";
+                }
+            }
+        }
+
+        private void ShowUpdateModal(UpdateCheckResult info)
+        {
+            var dlg = new Window
+            {
+                Title = "发现新版本 · NovaFSR",
+                Owner = this,
+                Width = 480,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = _bgCanvas,
+                Foreground = _textPrimary,
+                FontFamily = FontFamily
+            };
+            dlg.SourceInitialized += (s, e) => NativeWin32.ApplySteamDarkWindowStyle(new WindowInteropHelper(dlg).Handle);
+
+            var root = new StackPanel { Margin = new Thickness(22, 18, 22, 20) };
+            root.Children.Add(new TextBlock
+            {
+                Text = string.Format("NovaFSR v{0} → v{1}", DriverEngine.AppVersion, info.LatestVersion),
+                FontSize = 17,
+                FontWeight = FontWeights.Bold,
+                Foreground = _greenFg
+            });
+            root.Children.Add(new TextBlock
+            {
+                Text = IsCurrentGpuPatched()
+                    ? "原地一键升级，无需卸载旧版本；当前原版驱动备份保存在系统目录，升级过程完全保留。"
+                    : "原地一键升级，无需卸载旧版本，原版驱动备份与配置将完整保留。",
+                FontSize = 12,
+                Foreground = _textSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 12)
+            });
+
+            string notes = info.ReleaseNotes ?? "";
+            if (notes.Length > 900) notes = notes.Substring(0, 900) + "...";
+            var notesBox = new TextBox
+            {
+                Text = notes,
+                IsReadOnly = true,
+                Height = 140,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Background = _bgInner,
+                Foreground = _textPrimary,
+                BorderBrush = _borderHair,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8),
+                FontSize = 12
+            };
+            root.Children.Add(notesBox);
+
+            var txtProg = new TextBlock
+            {
+                Text = "",
+                FontSize = 11.5,
+                Foreground = _cyanFg,
+                Margin = new Thickness(0, 10, 0, 0),
+                Visibility = Visibility.Collapsed
+            };
+            root.Children.Add(txtProg);
+
+            var btnRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 14, 0, 0)
+            };
+
+            var btnWeb = CreateSubtleButton("打开发布页", 96, 32);
+            btnWeb.Margin = new Thickness(0, 0, 8, 0);
+            btnWeb.Click += (s, e) => { try { Process.Start(info.ReleasePageUrl); } catch { } };
+
+            var btnCancel = CreateSubtleButton("稍后", 76, 32);
+            btnCancel.Margin = new Thickness(0, 0, 8, 0);
+            btnCancel.Click += (s, e) => dlg.Close();
+
+            var btnUpgrade = CreateGradientButton("立即一键升级", 122, 32, _steamGreenGrad, _steamGreenHover);
+            btnUpgrade.Click += async (s, e) =>
+            {
+                btnUpgrade.IsEnabled = false;
+                btnCancel.IsEnabled = false;
+                btnWeb.IsEnabled = false;
+                txtProg.Visibility = Visibility.Visible;
+                txtProg.Text = "正在下载新版本安装包 (0%)...";
+
+                var res = await Task.Run(() => SelfUpdater.DownloadAndLaunchUpgrade(info, pct =>
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        txtProg.Text = pct < 100
+                            ? string.Format("正在下载新版本安装包 ({0}%)...", pct)
+                            : "下载完成，正在校验并启动原地替换...";
+                    }));
+                }));
+
+                if (!res.Success)
+                {
+                    txtProg.Foreground = _redFg;
+                    txtProg.Text = res.Message;
+                    btnUpgrade.IsEnabled = true;
+                    btnCancel.IsEnabled = true;
+                    btnWeb.IsEnabled = true;
+                }
+                else
+                {
+                    Log(res.Message);
+                    _allowDirectExit = true;
+                    dlg.Close();
+                    Application.Current.Shutdown();
+                }
+            };
+
+            btnRow.Children.Add(btnWeb);
+            btnRow.Children.Add(btnCancel);
+            btnRow.Children.Add(btnUpgrade);
+            root.Children.Add(btnRow);
+
+            dlg.Content = root;
+            dlg.ShowDialog();
         }
 
         private void UpdateHeroUi()
@@ -1188,6 +1871,13 @@ namespace NovaFSR
             {
                 _recoveryBanner.Visibility = Visibility.Visible;
                 _recoveryBannerText.Text = "驱动当前处于补丁态，游玩结束后请点击恢复原版驱动。";
+            }
+            else if (isPatched && !hasPending)
+            {
+                _recoveryBanner.Visibility = Visibility.Visible;
+                _recoveryBannerText.Text = _hasRecoverableBackup
+                    ? "驱动处于补丁态（已自动关联本地原版备份），点击右侧可恢复官方原版。"
+                    : "驱动处于补丁态，但未找到本地原版备份；请用原目录打开或覆盖安装官方 AMD 驱动恢复。";
             }
             else if (hasPending && !isPatched && sigValid)
             {
@@ -1318,12 +2008,71 @@ namespace NovaFSR
                 var res = await Task.Run(() => DriverEngine.RestoreOriginal(false, 3));
                 if (!res.Success)
                 {
-                    ShowOperationError("恢复失败", res);
+                    if (_selectedGpu != null && res.Message != null && res.Message.Contains("原版备份文件"))
+                    {
+                        Log("错误：" + res.Message.Replace("\n", " "));
+                        var pickAsk = MessageBox.Show(this,
+                            res.Message + "\n\n是否现在手动选择一个原版 amdxcffx64.dll（或旧版 .orig.dll 备份文件）进行恢复？",
+                            "恢复失败 · 手动选择备份", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                        if (pickAsk == MessageBoxResult.Yes)
+                        {
+                            using (var ofd = new Forms.OpenFileDialog
+                            {
+                                Title = "选择原版 amdxcffx64.dll 或旧版备份文件",
+                                Filter = "AMD FSR 原版备份|amdxcffx64*.dll|所有 DLL 文件|*.dll"
+                            })
+                            {
+                                if (ofd.ShowDialog() == Forms.DialogResult.OK)
+                                {
+                                    var gpu = _selectedGpu;
+                                    string chosen = ofd.FileName;
+                                    var manualRes = await Task.Run(() => DriverEngine.RestoreFromManualBackupFile(gpu, chosen, 3));
+                                    if (!manualRes.Success)
+                                        ShowOperationError("手动恢复失败", manualRes);
+                                    else
+                                    {
+                                        Log(manualRes.Message);
+                                        MessageBox.Show(this, manualRes.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        ShowOperationError("恢复失败", res);
+                    }
                 }
                 else
                 {
                     Log(res.Message);
-                    MessageBox.Show(this, res.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                    var spoofRec = GpuSpoofEngine.LoadSpoofRecord();
+                    if (spoofRec != null)
+                    {
+                        var alsoRestore = MessageBox.Show(this,
+                            res.Message + "\n\n检测到当前仍启用着显卡型号伪装（" + spoofRec.SpoofedName + "），是否一并还原为原型号（" + spoofRec.OriginalInfName + "）？",
+                            "NovaFSR · 恢复成功", MessageBoxButton.YesNo, MessageBoxImage.Information);
+                        if (alsoRestore == MessageBoxResult.Yes)
+                        {
+                            var spRes = await Task.Run(() => GpuSpoofEngine.RestoreSpoof(isBootRecover: false));
+                            Log(spRes.Message.Replace("\n", " "));
+                            if (spRes.Success && _selectedGpu != null)
+                            {
+                                var reload = MessageBox.Show(this, spRes.Message + "\n\n是否立即重启显卡驱动刷新显示？",
+                                    "显卡型号已还原", MessageBoxButton.YesNo, MessageBoxImage.Information);
+                                if (reload == MessageBoxResult.Yes)
+                                    await ExecuteRestartGpuCoreAsync(_selectedGpu.PnpDeviceId);
+                            }
+                            else if (!spRes.Success)
+                            {
+                                MessageBox.Show(this, spRes.Message, "还原型号失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        MessageBox.Show(this, res.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }
                 }
                 await RefreshAllAsync();
             }
@@ -1473,12 +2222,16 @@ namespace NovaFSR
                 if (_btnApplyPatch != null) _btnApplyPatch.IsEnabled = false;
                 if (_btnRestorePatch != null) _btnRestorePatch.IsEnabled = false;
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = false;
+                if (_btnSpoofApply != null) _btnSpoofApply.IsEnabled = false;
+                if (_btnSpoofRestore != null) _btnSpoofRestore.IsEnabled = false;
+                if (_btnRestartGpu != null) _btnRestartGpu.IsEnabled = false;
             }
             else
             {
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = true;
                 if (_selectedGpu != null || _gpus.Count == 0)
                     UpdateHeroUi();
+                UpdateSpoofUi();
             }
             Cursor = active ? Cursors.Wait : Cursors.Arrow;
         }

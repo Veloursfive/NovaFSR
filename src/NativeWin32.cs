@@ -801,5 +801,93 @@ namespace NovaFSR
                 sb.AppendFormat("{0:X2}", bytes[i]);
             return sb.ToString();
         }
+
+        // ==================== SetupAPI Device FriendlyName (No Enum ACL Mutation) ====================
+        private const uint SPDRP_FRIENDLYNAME = 0x0000000C;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SP_DEVINFO_DATA
+        {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern IntPtr SetupDiCreateDeviceInfoList(IntPtr ClassGuid, IntPtr hwndParent);
+
+        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool SetupDiOpenDeviceInfoW(
+            IntPtr DeviceInfoSet,
+            string DeviceInstanceId,
+            IntPtr hwndParent,
+            uint OpenFlags,
+            ref SP_DEVINFO_DATA DeviceInfoData);
+
+        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool SetupDiSetDeviceRegistryPropertyW(
+            IntPtr DeviceInfoSet,
+            ref SP_DEVINFO_DATA DeviceInfoData,
+            uint Property,
+            byte[] PropertyBuffer,
+            uint PropertyBufferSize);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
+
+        public static bool SetDeviceFriendlyName(string pnpDeviceId, string friendlyName, out string error)
+        {
+            error = "";
+            if (string.IsNullOrWhiteSpace(pnpDeviceId))
+            {
+                error = "无效的设备实例 ID";
+                return false;
+            }
+
+            IntPtr devInfo = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+            if (devInfo == IntPtr.Zero || devInfo == new IntPtr(-1))
+            {
+                error = "SetupDiCreateDeviceInfoList 失败: " + Marshal.GetLastWin32Error();
+                return false;
+            }
+
+            try
+            {
+                var data = new SP_DEVINFO_DATA
+                {
+                    cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA))
+                };
+                if (!SetupDiOpenDeviceInfoW(devInfo, pnpDeviceId, IntPtr.Zero, 0, ref data))
+                {
+                    error = "无法打开设备实例: " + Marshal.GetLastWin32Error();
+                    return false;
+                }
+
+                byte[] buf = null;
+                uint size = 0;
+                if (!string.IsNullOrEmpty(friendlyName))
+                {
+                    buf = Encoding.Unicode.GetBytes(friendlyName + "\0");
+                    size = (uint)buf.Length;
+                }
+
+                if (!SetupDiSetDeviceRegistryPropertyW(devInfo, ref data, SPDRP_FRIENDLYNAME, buf, size))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    // ERROR_INVALID_DATA (13) or ERROR_FILE_NOT_FOUND (2) when deleting a non-existent property is benign
+                    if (buf == null && (err == 2 || err == 13 || err == 1168))
+                        return true;
+                    error = "写入设备 FriendlyName 失败: " + err;
+                    return false;
+                }
+
+                return true;
+            }
+            finally
+            {
+                SetupDiDestroyDeviceInfoList(devInfo);
+            }
+        }
     }
 }

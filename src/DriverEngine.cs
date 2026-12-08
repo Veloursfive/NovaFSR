@@ -131,7 +131,7 @@ namespace NovaFSR
             {
                 RiskAcknowledged = false,
                 EnableBootSelfHeal = true,
-                AutoCleanShaderCache = true,
+                AutoCleanShaderCache = false,
                 EnableDeltaForceCrashFix = true,
                 SelectedPnpDeviceId = ""
             };
@@ -184,7 +184,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.3.0";
+        public const string AppVersion = "1.3.1";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -2256,6 +2256,14 @@ namespace NovaFSR
                 sb.AppendLine("    Scan: " + (g.Scan != null ? (g.Scan.State + " | " + g.Scan.Message) : "null"));
                 if (g.Scan != null && g.Scan.CrashFix != null)
                     sb.AppendLine("    CrashFix: Avail=" + g.Scan.CrashFix.Available + " | Patched=" + g.Scan.CrashFix.AlreadyPatched);
+            }
+
+            var dxgiList = NativeWin32.QueryDxgiAdapterSummaries();
+            if (dxgiList.Count > 0)
+            {
+                sb.AppendLine("DXGI Adapters (" + dxgiList.Count + "):");
+                foreach (string line in dxgiList)
+                    sb.AppendLine("  - " + line);
             }
 
             AppendRecentLogTail(sb, "guard.log", 25);

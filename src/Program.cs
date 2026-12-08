@@ -9,8 +9,8 @@ using System.Windows;
 [assembly: AssemblyCompany("时一Five")]
 [assembly: AssemblyProduct("NovaFSR")]
 [assembly: AssemblyCopyright("Copyright © 2026 时一Five")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyFileVersion("1.3.1.0")]
 
 namespace NovaFSR
 {
@@ -68,12 +68,6 @@ namespace NovaFSR
             DriverEngine.AppendLog("boot_recover.log", "=== Boot self-heal recovery triggered ===");
             var res = DriverEngine.RestoreOriginal(isBootRecover: true, maxRetrySeconds: 20);
             DriverEngine.AppendLog("boot_recover.log", string.Format("Driver restore: Success={0}, Msg={1}", res.Success, res.Message));
-
-            if (GpuSpoofEngine.LoadSpoofRecord() != null)
-            {
-                var spoofRes = GpuSpoofEngine.RestoreSpoof(isBootRecover: true);
-                DriverEngine.AppendLog("boot_recover.log", string.Format("GPU spoof restore: Success={0}, Msg={1}", spoofRes.Success, spoofRes.Message));
-            }
             return res.Success ? 0 : 1;
         }
 

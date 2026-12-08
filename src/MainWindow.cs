@@ -84,7 +84,6 @@ namespace NovaFSR
         private Button _btnRestorePatch;
 
         private CheckBox _chkBootSelfHeal;
-        private CheckBox _chkAutoCleanCache;
         private CheckBox _chkDeltaForceFix;
         private Button _btnCleanCache;
         private TextBlock _txtTdrStatus;
@@ -99,7 +98,6 @@ namespace NovaFSR
         private TextBlock _txtSpoofInfo;
         private Button _btnSpoofApply;
         private Button _btnSpoofRestore;
-        private Button _btnRestartGpu;
 
         private TextBlock _txtDiagHint;
         private StackPanel _diagResultPanel;
@@ -526,16 +524,10 @@ namespace NovaFSR
             sp.Children.Add(_chkDeltaForceFix);
 
             _chkBootSelfHeal = CreateSteamToggle("黑屏 / 掉驱动重启后自动恢复原版驱动", _settings.EnableBootSelfHeal);
-            _chkBootSelfHeal.Margin = new Thickness(0, 4, 0, 5);
+            _chkBootSelfHeal.Margin = new Thickness(0, 4, 0, 10);
             _chkBootSelfHeal.Checked += (s, e) => { _settings.EnableBootSelfHeal = true; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
             _chkBootSelfHeal.Unchecked += (s, e) => { _settings.EnableBootSelfHeal = false; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
             sp.Children.Add(_chkBootSelfHeal);
-
-            _chkAutoCleanCache = CreateSteamToggle("启用补丁时自动清理旧着色器缓存", _settings.AutoCleanShaderCache);
-            _chkAutoCleanCache.Margin = new Thickness(0, 4, 0, 10);
-            _chkAutoCleanCache.Checked += (s, e) => { _settings.AutoCleanShaderCache = true; DriverEngine.SaveSettings(_settings); };
-            _chkAutoCleanCache.Unchecked += (s, e) => { _settings.AutoCleanShaderCache = false; DriverEngine.SaveSettings(_settings); };
-            sp.Children.Add(_chkAutoCleanCache);
 
             // Shader cache action row
             var cacheBox = CreateInnerRow();
@@ -711,15 +703,17 @@ namespace NovaFSR
             var btnCopyQq = CreateSubtleButton("复制群号", 84, 28);
             btnCopyQq.Click += async (s, e) =>
             {
-                try
+                if (TryCopyToClipboard("1132943188"))
                 {
-                    Clipboard.SetText("1132943188");
                     btnCopyQq.Content = "已复制 ✓";
                     Log("已复制反馈 QQ 群号：1132943188");
                     await Task.Delay(1600);
                     btnCopyQq.Content = "复制群号";
                 }
-                catch { }
+                else
+                {
+                    Log("复制 QQ 群号失败：剪贴板正被其他程序占用（QQ群：1132943188）。");
+                }
             };
             Grid.SetColumn(btnCopyQq, 1);
             qqGrid.Children.Add(btnCopyQq);
@@ -782,21 +776,15 @@ namespace NovaFSR
             grid.Children.Add(left);
 
             var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _btnSpoofApply = CreateGradientButton("改为 RX 560", 104, 30, _steamBlueGrad, _steamBlueHover);
-            _btnSpoofApply.Margin = new Thickness(0, 0, 8, 0);
+            _btnSpoofApply = CreateGradientButton("改为 RX 560", 112, 30, _steamBlueGrad, _steamBlueHover);
             _btnSpoofApply.Click += async (s, e) => await ExecuteApplySpoofAsync();
 
-            _btnSpoofRestore = CreateGradientButton("还原型号", 96, 30, _steamGreenGrad, _steamGreenHover);
-            _btnSpoofRestore.Margin = new Thickness(0, 0, 8, 0);
+            _btnSpoofRestore = CreateGradientButton("还原型号", 112, 30, _steamGreenGrad, _steamGreenHover);
             _btnSpoofRestore.Visibility = Visibility.Collapsed;
             _btnSpoofRestore.Click += async (s, e) => await ExecuteRestoreSpoofAsync();
 
-            _btnRestartGpu = CreateSubtleButton("重启显卡驱动", 104, 30);
-            _btnRestartGpu.Click += async (s, e) => await ExecuteRestartGpuAsync();
-
             btns.Children.Add(_btnSpoofApply);
             btns.Children.Add(_btnSpoofRestore);
-            btns.Children.Add(_btnRestartGpu);
             Grid.SetColumn(btns, 1);
             grid.Children.Add(btns);
 
@@ -827,11 +815,21 @@ namespace NovaFSR
                 try
                 {
                     string report = await Task.Run(() => DriverEngine.BuildDiagnosticReport(_gpus));
-                    Clipboard.SetText(report);
-                    btnDiag.Content = "已复制 ✓";
-                    Log("已复制完整诊断信息到剪贴板，可直接发群排查。");
-                    await Task.Delay(1600);
-                    btnDiag.Content = "复制诊断信息";
+                    if (TryCopyToClipboard(report))
+                    {
+                        btnDiag.Content = "已复制 ✓";
+                        Log("已复制完整诊断信息到剪贴板，可直接发群排查。");
+                        await Task.Delay(1600);
+                        btnDiag.Content = "复制诊断信息";
+                    }
+                    else
+                    {
+                        Directory.CreateDirectory(DriverEngine.LogsDir);
+                        string fallbackFile = System.IO.Path.Combine(DriverEngine.LogsDir, "diagnostic_report.txt");
+                        File.WriteAllText(fallbackFile, report, System.Text.Encoding.UTF8);
+                        Log("剪贴板被其他程序占用，已自动导出诊断文件：" + fallbackFile);
+                        try { Process.Start("notepad.exe", fallbackFile); } catch { }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -1175,7 +1173,7 @@ namespace NovaFSR
                 Text =
                     "1. 驱动签名变动：启用补丁后，系统驱动组件将暂时失去官方数字签名；游戏结束后请及时点击「恢复原版驱动」。\n\n" +
                     "2. 反作弊风险：本工具不修改游戏文件，但在含内核级反作弊（ACE / EAC / Vanguard 等）的联网游戏中使用并非零风险，如触发策略拦截或账号异常需自行承担后果。\n\n" +
-                    "3. 防闪退建议：使用前请关闭 Windows 与 Adrenalin 驱动自动更新，并保持「重启自动恢复」与「清理着色器缓存」开启。",
+                    "3. 防闪退建议：使用前请关闭 Windows 与 Adrenalin 驱动自动更新，保持「重启自动恢复」开启，并在游戏内重新预热着色器。",
                 FontSize = 12.5,
                 Foreground = _textPrimary,
                 TextWrapping = TextWrapping.Wrap,
@@ -1484,12 +1482,10 @@ namespace NovaFSR
                 _btnSpoofApply.Visibility = Visibility.Visible;
                 _btnSpoofApply.IsEnabled = false;
                 _btnSpoofRestore.Visibility = Visibility.Collapsed;
-                _btnRestartGpu.IsEnabled = false;
                 return;
             }
 
             _txtSpoofInfo.Text = st.Summary;
-            _btnRestartGpu.IsEnabled = !_isBusy && st.State != GpuSpoofState.Unsupported;
 
             switch (st.State)
             {
@@ -1606,27 +1602,6 @@ namespace NovaFSR
                         await ExecuteRestartGpuCoreAsync(pnpId);
                     }
                 }
-                await RefreshAllAsync();
-            }
-            finally
-            {
-                SetBusy(false);
-                UpdateSpoofUi();
-            }
-        }
-
-        private async Task ExecuteRestartGpuAsync()
-        {
-            if (_selectedGpu == null) return;
-            var ask = MessageBox.Show(this,
-                "即将重载选中的 AMD 独显驱动以使型号修改生效，屏幕会闪黑 1~3 秒（建议先保存游戏或重要画面）。\n\n是否继续？",
-                "重启显卡驱动 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (ask != MessageBoxResult.Yes) return;
-
-            SetBusy(true);
-            try
-            {
-                await ExecuteRestartGpuCoreAsync(_selectedGpu.PnpDeviceId);
                 await RefreshAllAsync();
             }
             finally
@@ -1966,7 +1941,6 @@ namespace NovaFSR
             try
             {
                 bool enableBoot = _chkBootSelfHeal.IsChecked == true;
-                bool cleanCache = _chkAutoCleanCache.IsChecked == true;
                 bool enableCrashFix = _chkDeltaForceFix.IsChecked == true;
                 var gpu = _selectedGpu;
 
@@ -1979,15 +1953,8 @@ namespace NovaFSR
                 else
                 {
                     Log(res.Message);
-                    string extra = "";
-                    if (cleanCache)
-                    {
-                        var cacheRes = await Task.Run(() => DriverEngine.ClearAmdShaderCaches());
-                        Log(cacheRes.Summary);
-                        extra = "\n" + cacheRes.Summary;
-                    }
                     MessageBox.Show(this,
-                        res.Message + extra + "\n\n建议进入游戏后重新编译一次着色器；游玩结束后记得回来点击「恢复原版驱动」。",
+                        res.Message + "\n\n建议进游戏后自行重新预热一次着色器；游玩结束后记得回来点击「恢复原版驱动」。",
                         "NovaFSR · 启用成功", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
                 await RefreshAllAsync();
@@ -2046,33 +2013,7 @@ namespace NovaFSR
                 else
                 {
                     Log(res.Message);
-                    var spoofRec = GpuSpoofEngine.LoadSpoofRecord();
-                    if (spoofRec != null)
-                    {
-                        var alsoRestore = MessageBox.Show(this,
-                            res.Message + "\n\n检测到当前仍启用着显卡型号伪装（" + spoofRec.SpoofedName + "），是否一并还原为原型号（" + spoofRec.OriginalInfName + "）？",
-                            "NovaFSR · 恢复成功", MessageBoxButton.YesNo, MessageBoxImage.Information);
-                        if (alsoRestore == MessageBoxResult.Yes)
-                        {
-                            var spRes = await Task.Run(() => GpuSpoofEngine.RestoreSpoof(isBootRecover: false));
-                            Log(spRes.Message.Replace("\n", " "));
-                            if (spRes.Success && _selectedGpu != null)
-                            {
-                                var reload = MessageBox.Show(this, spRes.Message + "\n\n是否立即重启显卡驱动刷新显示？",
-                                    "显卡型号已还原", MessageBoxButton.YesNo, MessageBoxImage.Information);
-                                if (reload == MessageBoxResult.Yes)
-                                    await ExecuteRestartGpuCoreAsync(_selectedGpu.PnpDeviceId);
-                            }
-                            else if (!spRes.Success)
-                            {
-                                MessageBox.Show(this, spRes.Message, "还原型号失败", MessageBoxButton.OK, MessageBoxImage.Warning);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        MessageBox.Show(this, res.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
-                    }
+                    MessageBox.Show(this, res.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
                 await RefreshAllAsync();
             }
@@ -2224,7 +2165,6 @@ namespace NovaFSR
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = false;
                 if (_btnSpoofApply != null) _btnSpoofApply.IsEnabled = false;
                 if (_btnSpoofRestore != null) _btnSpoofRestore.IsEnabled = false;
-                if (_btnRestartGpu != null) _btnRestartGpu.IsEnabled = false;
             }
             else
             {
@@ -2234,6 +2174,32 @@ namespace NovaFSR
                 UpdateSpoofUi();
             }
             Cursor = active ? Cursors.Wait : Cursors.Arrow;
+        }
+
+        private static bool TryCopyToClipboard(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            try
+            {
+                // WinForms SetDataObject has built-in retry against transient OpenClipboard locks (e.g. remote desktop / clipboard managers)
+                Forms.Clipboard.SetDataObject(text, true, 12, 40);
+                return true;
+            }
+            catch { }
+
+            for (int i = 0; i < 6; i++)
+            {
+                try
+                {
+                    Clipboard.SetDataObject(text, true);
+                    return true;
+                }
+                catch
+                {
+                    Thread.Sleep(50);
+                }
+            }
+            return false;
         }
 
         private void Log(string msg)

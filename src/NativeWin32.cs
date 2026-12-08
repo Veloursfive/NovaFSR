@@ -802,7 +802,8 @@ namespace NovaFSR
             return sb.ToString();
         }
 
-        // ==================== SetupAPI Device FriendlyName (No Enum ACL Mutation) ====================
+        // ==================== SetupAPI Device Properties (No Enum ACL Mutation) ====================
+        private const uint SPDRP_DEVICEDESC = 0x00000000;
         private const uint SPDRP_FRIENDLYNAME = 0x0000000C;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -838,6 +839,16 @@ namespace NovaFSR
 
         public static bool SetDeviceFriendlyName(string pnpDeviceId, string friendlyName, out string error)
         {
+            return SetDeviceRegistryStringProperty(pnpDeviceId, SPDRP_FRIENDLYNAME, "FriendlyName", friendlyName, out error);
+        }
+
+        public static bool SetDeviceDescription(string pnpDeviceId, string deviceDesc, out string error)
+        {
+            return SetDeviceRegistryStringProperty(pnpDeviceId, SPDRP_DEVICEDESC, "DeviceDesc", deviceDesc, out error);
+        }
+
+        private static bool SetDeviceRegistryStringProperty(string pnpDeviceId, uint propId, string propLabel, string value, out string error)
+        {
             error = "";
             if (string.IsNullOrWhiteSpace(pnpDeviceId))
             {
@@ -866,19 +877,18 @@ namespace NovaFSR
 
                 byte[] buf = null;
                 uint size = 0;
-                if (!string.IsNullOrEmpty(friendlyName))
+                if (!string.IsNullOrEmpty(value))
                 {
-                    buf = Encoding.Unicode.GetBytes(friendlyName + "\0");
+                    buf = Encoding.Unicode.GetBytes(value + "\0");
                     size = (uint)buf.Length;
                 }
 
-                if (!SetupDiSetDeviceRegistryPropertyW(devInfo, ref data, SPDRP_FRIENDLYNAME, buf, size))
+                if (!SetupDiSetDeviceRegistryPropertyW(devInfo, ref data, propId, buf, size))
                 {
                     int err = Marshal.GetLastWin32Error();
-                    // ERROR_INVALID_DATA (13) or ERROR_FILE_NOT_FOUND (2) when deleting a non-existent property is benign
                     if (buf == null && (err == 2 || err == 13 || err == 1168))
                         return true;
-                    error = "写入设备 FriendlyName 失败: " + err;
+                    error = "写入设备 " + propLabel + " 失败: " + err;
                     return false;
                 }
 
@@ -888,6 +898,84 @@ namespace NovaFSR
             {
                 SetupDiDestroyDeviceInfoList(devInfo);
             }
+        }
+
+        // ==================== DXGI Adapter Description Query (Exact Game-Visible Name) ====================
+        private static readonly Guid IID_IDXGIFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DXGI_ADAPTER_DESC1
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string Description;
+            public uint VendorId;
+            public uint DeviceId;
+            public uint SubSysId;
+            public uint Revision;
+            public UIntPtr DedicatedVideoMemory;
+            public UIntPtr DedicatedSystemMemory;
+            public UIntPtr SharedSystemMemory;
+            public uint AdapterLuidLow;
+            public int AdapterLuidHigh;
+            public uint Flags;
+        }
+
+        [DllImport("dxgi.dll")]
+        private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int EnumAdapters1Delegate(IntPtr factory, uint adapterIndex, out IntPtr ppAdapter);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetDesc1Delegate(IntPtr adapter, out DXGI_ADAPTER_DESC1 pDesc);
+
+        public static List<string> QueryDxgiAdapterSummaries()
+        {
+            var list = new List<string>();
+            IntPtr factory = IntPtr.Zero;
+            try
+            {
+                Guid iid = IID_IDXGIFactory1;
+                if (CreateDXGIFactory1(ref iid, out factory) != 0 || factory == IntPtr.Zero)
+                    return list;
+
+                IntPtr vtable = Marshal.ReadIntPtr(factory);
+                IntPtr enumPtr = Marshal.ReadIntPtr(vtable, 12 * IntPtr.Size);
+                var enumAdapters1 = (EnumAdapters1Delegate)Marshal.GetDelegateForFunctionPointer(enumPtr, typeof(EnumAdapters1Delegate));
+
+                for (uint i = 0; i < 16; i++)
+                {
+                    IntPtr adapter;
+                    int hr = enumAdapters1(factory, i, out adapter);
+                    if (hr == DXGI_ERROR_NOT_FOUND || hr < 0 || adapter == IntPtr.Zero)
+                        break;
+
+                    try
+                    {
+                        IntPtr aVtable = Marshal.ReadIntPtr(adapter);
+                        IntPtr descPtr = Marshal.ReadIntPtr(aVtable, 10 * IntPtr.Size);
+                        var getDesc1 = (GetDesc1Delegate)Marshal.GetDelegateForFunctionPointer(descPtr, typeof(GetDesc1Delegate));
+                        DXGI_ADAPTER_DESC1 desc;
+                        if (getDesc1(adapter, out desc) == 0)
+                        {
+                            list.Add(string.Format("#{0}: {1} (VEN_{2:X4}&DEV_{3:X4})",
+                                i, (desc.Description ?? "").Trim(), desc.VendorId, desc.DeviceId));
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.Release(adapter);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (factory != IntPtr.Zero)
+                    Marshal.Release(factory);
+            }
+            return list;
         }
     }
 }

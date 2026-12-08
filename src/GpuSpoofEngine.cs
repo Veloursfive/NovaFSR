@@ -17,6 +17,12 @@ namespace NovaFSR
         Unsupported
     }
 
+    public class DirectXCacheBackup
+    {
+        public string RegPath { get; set; }
+        public string OriginalDescription { get; set; }
+    }
+
     public class GpuSpoofRecord
     {
         public string PnpDeviceId { get; set; }
@@ -24,12 +30,14 @@ namespace NovaFSR
         public string ClassSubKey { get; set; }           // e.g. {4d36e968-e325-11ce-bfc1-08002be10318}\0000
         public string OriginalInfName { get; set; }
         public string OriginalDriverDesc { get; set; }
+        public string OriginalDeviceDesc { get; set; }
         public bool HadFriendlyName { get; set; }
         public string OriginalFriendlyName { get; set; }
         public bool HadAdapterString { get; set; }
         public int OriginalAdapterStringKind { get; set; } // RegistryValueKind as int
         public string OriginalAdapterStringBase64 { get; set; }
         public string OriginalAdapterStringText { get; set; }
+        public List<DirectXCacheBackup> DirectXCacheBackups { get; set; }
         public string SpoofedName { get; set; }
         public string ModifiedAtUtc { get; set; }
     }
@@ -161,6 +169,7 @@ namespace NovaFSR
             }
 
             string infOriginalName = ResolveOriginalNameFromInf(enumDeviceDesc, infPath, matchingDevId);
+            string deviceDescNormalized = ExtractDisplayPart(enumDeviceDesc);
             string friendlyNormalized = ExtractDisplayPart(enumFriendlyName);
             string currentShown = !string.IsNullOrWhiteSpace(driverDesc) ? driverDesc.Trim() : (gpu.DisplayName ?? "").Trim();
 
@@ -176,12 +185,14 @@ namespace NovaFSR
             {
                 bool matchesSpoofed =
                     NameEquals(driverDesc, rec.SpoofedName) ||
+                    NameEquals(deviceDescNormalized, rec.SpoofedName) ||
                     NameEquals(friendlyNormalized, rec.SpoofedName) ||
                     NameEquals(gpu.DisplayName, rec.SpoofedName);
 
                 bool matchesOriginal =
                     !string.IsNullOrWhiteSpace(groundTruth) &&
                     NameEquals(driverDesc, groundTruth) &&
+                    (string.IsNullOrWhiteSpace(deviceDescNormalized) || NameEquals(deviceDescNormalized, groundTruth)) &&
                     (string.IsNullOrWhiteSpace(friendlyNormalized) || NameEquals(friendlyNormalized, groundTruth));
 
                 if (matchesOriginal)
@@ -236,6 +247,8 @@ namespace NovaFSR
             {
                 if (!string.IsNullOrWhiteSpace(driverDesc) && !NameEquals(driverDesc, infOriginalName))
                     externallyModified = true;
+                if (!string.IsNullOrWhiteSpace(deviceDescNormalized) && !NameEquals(deviceDescNormalized, infOriginalName))
+                    externallyModified = true;
                 if (!string.IsNullOrWhiteSpace(friendlyNormalized) && !NameEquals(friendlyNormalized, infOriginalName))
                     externallyModified = true;
                 if (!string.IsNullOrWhiteSpace(adapterStrText) && !NameEquals(adapterStrText, infOriginalName))
@@ -243,7 +256,8 @@ namespace NovaFSR
                 if (!string.IsNullOrWhiteSpace(gpu.DisplayName) && !NameEquals(gpu.DisplayName, infOriginalName))
                     externallyModified = true;
             }
-            if (LooksLikeNonAmdBrand(driverDesc) || LooksLikeNonAmdBrand(friendlyNormalized) || LooksLikeNonAmdBrand(gpu.DisplayName))
+            if (LooksLikeNonAmdBrand(driverDesc) || LooksLikeNonAmdBrand(deviceDescNormalized) ||
+                LooksLikeNonAmdBrand(friendlyNormalized) || LooksLikeNonAmdBrand(gpu.DisplayName))
             {
                 externallyModified = true;
             }
@@ -312,6 +326,7 @@ namespace NovaFSR
                 out adapterStrText, out adapterKind, out adapterRawBytes))
                 return OperationResult.Fail("无法读取目标显卡的 Class 注册表信息。");
 
+            var dxBackups = FindMatchingDirectXCacheEntries(gpu.HardwareDevId);
             var rec = new GpuSpoofRecord
             {
                 PnpDeviceId = gpu.PnpDeviceId,
@@ -319,12 +334,14 @@ namespace NovaFSR
                 ClassSubKey = driverSubKey,
                 OriginalInfName = status.OriginalHardwareName,
                 OriginalDriverDesc = driverDesc ?? "",
+                OriginalDeviceDesc = enumDeviceDesc ?? "",
                 HadFriendlyName = enumFriendlyName != null,
                 OriginalFriendlyName = enumFriendlyName ?? "",
                 HadAdapterString = adapterKind != RegistryValueKind.Unknown,
                 OriginalAdapterStringKind = (int)adapterKind,
                 OriginalAdapterStringBase64 = adapterRawBytes != null ? Convert.ToBase64String(adapterRawBytes) : "",
                 OriginalAdapterStringText = adapterStrText ?? "",
+                DirectXCacheBackups = dxBackups,
                 SpoofedName = targetName,
                 ModifiedAtUtc = DateTime.UtcNow.ToString("o")
             };
@@ -358,14 +375,18 @@ namespace NovaFSR
 
                 string fnErr;
                 if (!NativeWin32.SetDeviceFriendlyName(gpu.PnpDeviceId, targetName, out fnErr))
-                {
                     DriverEngine.AppendLog("guard.log", "SetDeviceFriendlyName warning during spoof: " + fnErr);
-                }
 
-                DriverEngine.AppendLog("guard.log", string.Format("GPU Spoof APPLIED: {0} -> {1} ({2})",
-                    rec.OriginalInfName, targetName, gpu.PnpDeviceId));
+                string ddErr;
+                if (!NativeWin32.SetDeviceDescription(gpu.PnpDeviceId, targetName, out ddErr))
+                    DriverEngine.AppendLog("guard.log", "SetDeviceDescription warning during spoof: " + ddErr);
 
-                return OperationResult.Ok(string.Format("已将 {0} 修改为 {1}。\n请点击「重启显卡驱动」（或重启电脑）使修改立即生效。",
+                UpdateDirectXCacheDescriptions(dxBackups, targetName, "guard.log");
+
+                DriverEngine.AppendLog("guard.log", string.Format("GPU Spoof APPLIED: {0} -> {1} ({2}, DXCache={3})",
+                    rec.OriginalInfName, targetName, gpu.PnpDeviceId, dxBackups.Count));
+
+                return OperationResult.Ok(string.Format("已将 {0} 修改为 {1}。",
                     rec.OriginalInfName, targetName));
             }
             catch (Exception ex)
@@ -428,12 +449,27 @@ namespace NovaFSR
                     DriverEngine.AppendLog(logName, "SetDeviceFriendlyName warning during restore: " + fnErr);
                 }
 
+                // Restore DeviceDesc to clean original hardware name (never write raw @oem... via SetupAPI)
+                string cleanOrigName = !string.IsNullOrWhiteSpace(rec.OriginalInfName)
+                    ? rec.OriginalInfName
+                    : (!string.IsNullOrWhiteSpace(rec.OriginalDriverDesc)
+                        ? rec.OriginalDriverDesc
+                        : ExtractDisplayPart(rec.OriginalDeviceDesc));
+                if (!string.IsNullOrWhiteSpace(cleanOrigName))
+                {
+                    string ddErr;
+                    if (!NativeWin32.SetDeviceDescription(rec.PnpDeviceId, cleanOrigName, out ddErr))
+                        DriverEngine.AppendLog(logName, "SetDeviceDescription warning during restore: " + ddErr);
+                }
+
+                RestoreDirectXCacheDescriptions(rec.DirectXCacheBackups, rec.HardwareDevId, cleanOrigName, logName);
+
                 ClearSpoofRecord();
                 DriverEngine.AppendLog(logName, string.Format("GPU Spoof RESTORED: {0} ({1})",
-                    rec.OriginalInfName, rec.PnpDeviceId));
+                    cleanOrigName, rec.PnpDeviceId));
 
-                return OperationResult.Ok(string.Format("已还原显卡型号为 {0}。\n点击「重启显卡驱动」（或重启电脑）即可刷新显示。",
-                    !string.IsNullOrWhiteSpace(rec.OriginalInfName) ? rec.OriginalInfName : rec.OriginalDriverDesc));
+                return OperationResult.Ok(string.Format("已还原显卡型号为 {0}。",
+                    cleanOrigName));
             }
             catch (Exception ex)
             {
@@ -683,6 +719,118 @@ namespace NovaFSR
         private static bool NameEquals(string a, string b)
         {
             return string.Equals((a ?? "").Trim(), (b ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        // ==================== DirectX Adapter Description Cache Helpers ====================
+        private static int ParsePciDeviceIdInt(string hardwareDevId)
+        {
+            if (string.IsNullOrWhiteSpace(hardwareDevId)) return -1;
+            var m = Regex.Match(hardwareDevId, @"DEV_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+            if (!m.Success) return -1;
+            int val;
+            return int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out val) ? val : -1;
+        }
+
+        private static List<DirectXCacheBackup> FindMatchingDirectXCacheEntries(string hardwareDevId)
+        {
+            var list = new List<DirectXCacheBackup>();
+            int targetDevId = ParsePciDeviceIdInt(hardwareDevId);
+            if (targetDevId <= 0) return list;
+
+            string[] roots = new[]
+            {
+                @"SOFTWARE\Microsoft\DirectX",
+                @"SOFTWARE\WOW6432Node\Microsoft\DirectX"
+            };
+
+            foreach (string rootPath in roots)
+            {
+                try
+                {
+                    using (var root = Registry.LocalMachine.OpenSubKey(rootPath))
+                    {
+                        if (root == null) continue;
+                        foreach (string subName in root.GetSubKeyNames())
+                        {
+                            if (!subName.StartsWith("{")) continue;
+                            using (var sk = root.OpenSubKey(subName))
+                            {
+                                if (sk == null) continue;
+                                object vidObj = sk.GetValue("VendorId");
+                                object didObj = sk.GetValue("DeviceId");
+                                object descObj = sk.GetValue("Description");
+                                if (vidObj == null || didObj == null || descObj == null) continue;
+
+                                int vid = Convert.ToInt32(vidObj);
+                                int did = Convert.ToInt32(didObj);
+                                // 0x1002 = 4098 (AMD PCI Vendor ID)
+                                if (vid == 0x1002 && did == targetDevId)
+                                {
+                                    list.Add(new DirectXCacheBackup
+                                    {
+                                        RegPath = rootPath + "\\" + subName,
+                                        OriginalDescription = Convert.ToString(descObj) ?? ""
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return list;
+        }
+
+        private static void UpdateDirectXCacheDescriptions(List<DirectXCacheBackup> entries, string newName, string logName)
+        {
+            if (entries == null) return;
+            foreach (var item in entries)
+            {
+                if (item == null || string.IsNullOrWhiteSpace(item.RegPath)) continue;
+                try
+                {
+                    using (var sk = Registry.LocalMachine.OpenSubKey(item.RegPath, writable: true))
+                    {
+                        if (sk != null)
+                            sk.SetValue("Description", newName, RegistryValueKind.String);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DriverEngine.AppendLog(logName, "UpdateDirectXCache warning (" + item.RegPath + "): " + ex.Message);
+                }
+            }
+        }
+
+        private static void RestoreDirectXCacheDescriptions(List<DirectXCacheBackup> backups, string hardwareDevId, string fallbackOrigName, string logName)
+        {
+            if (backups != null && backups.Count > 0)
+            {
+                foreach (var item in backups)
+                {
+                    if (item == null || string.IsNullOrWhiteSpace(item.RegPath)) continue;
+                    string restoreVal = !string.IsNullOrWhiteSpace(item.OriginalDescription) ? item.OriginalDescription : fallbackOrigName;
+                    if (string.IsNullOrWhiteSpace(restoreVal)) continue;
+                    try
+                    {
+                        using (var sk = Registry.LocalMachine.OpenSubKey(item.RegPath, writable: true))
+                        {
+                            if (sk != null)
+                                sk.SetValue("Description", restoreVal, RegistryValueKind.String);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        DriverEngine.AppendLog(logName, "RestoreDirectXCache warning (" + item.RegPath + "): " + ex.Message);
+                    }
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(fallbackOrigName))
+            {
+                // Fallback for records created by v1.3.0 (before DirectXCacheBackups field existed)
+                var currentEntries = FindMatchingDirectXCacheEntries(hardwareDevId);
+                UpdateDirectXCacheDescriptions(currentEntries, fallbackOrigName, logName);
+            }
         }
 
         private static bool LooksLikeNonAmdBrand(string name)

@@ -50,6 +50,23 @@ namespace NovaFSR
         public string StatusSummary { get; set; }
     }
 
+    public class Fsr4LiteProviderPatchEntry
+    {
+        public string ProviderName { get; set; }
+        public bool IsLite { get; set; }
+        public uint CanProvideRva { get; set; }
+        public int CanProvideRaw { get; set; }
+        public bool AlreadyPatched { get; set; }
+    }
+
+    public class Fsr4LiteModelSite
+    {
+        public bool Available { get; set; }
+        public bool AlreadyPatched { get; set; }
+        public List<Fsr4LiteProviderPatchEntry> Entries { get; set; }
+        public string StatusSummary { get; set; }
+    }
+
     public class PatchScanResult
     {
         public PatchScanState State { get; set; }
@@ -60,6 +77,7 @@ namespace NovaFSR
         public byte[] PatchedBytes { get; set; }
         public string Message { get; set; }
         public DeltaForceCrashFixSite CrashFix { get; set; }
+        public Fsr4LiteModelSite LiteModel { get; set; }
     }
 
     public class AmdGpuInfo
@@ -123,6 +141,7 @@ namespace NovaFSR
         public bool EnableBootSelfHeal { get; set; }
         public bool AutoCleanShaderCache { get; set; }
         public bool EnableDeltaForceCrashFix { get; set; }
+        public bool EnableFsr4LiteModel { get; set; }
         public string SelectedPnpDeviceId { get; set; }
 
         public static UserSettings CreateDefault()
@@ -133,6 +152,7 @@ namespace NovaFSR
                 EnableBootSelfHeal = true,
                 AutoCleanShaderCache = false,
                 EnableDeltaForceCrashFix = true,
+                EnableFsr4LiteModel = false,
                 SelectedPnpDeviceId = ""
             };
         }
@@ -184,7 +204,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.3.1";
+        public const string AppVersion = "1.3.2";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -682,6 +702,120 @@ namespace NovaFSR
             public uint VirtualSize;
             public int RawOffset;
             public int RawSize;
+            public uint Characteristics;
+        }
+
+        private static bool ParsePe64Layout(byte[] data, out ulong imageBase, out List<PeSectionRange> allSections)
+        {
+            imageBase = 0;
+            allSections = new List<PeSectionRange>();
+            if (data == null || data.Length < 0x100) return false;
+            if (data[0] != 'M' || data[1] != 'Z') return false;
+
+            int peOff = BitConverter.ToInt32(data, 0x3C);
+            if (peOff <= 0 || peOff + 24 + 32 >= data.Length) return false;
+            if (data[peOff] != 'P' || data[peOff + 1] != 'E' || data[peOff + 2] != 0 || data[peOff + 3] != 0)
+                return false;
+
+            ushort numSections = BitConverter.ToUInt16(data, peOff + 6);
+            ushort optHeaderSize = BitConverter.ToUInt16(data, peOff + 20);
+            int optOff = peOff + 24;
+            if (optHeaderSize < 32 || optOff + optHeaderSize > data.Length) return false;
+
+            ushort magic = BitConverter.ToUInt16(data, optOff);
+            if (magic != 0x20B) return false; // PE32+ (x64)
+            imageBase = BitConverter.ToUInt64(data, optOff + 24);
+
+            int secTableOff = optOff + optHeaderSize;
+            for (int i = 0; i < numSections; i++)
+            {
+                int off = secTableOff + i * 40;
+                if (off + 40 > data.Length) break;
+
+                uint virtSize = BitConverter.ToUInt32(data, off + 8);
+                uint virtAddr = BitConverter.ToUInt32(data, off + 12);
+                uint rawSize = BitConverter.ToUInt32(data, off + 16);
+                uint rawPtr = BitConverter.ToUInt32(data, off + 20);
+                uint chars = BitConverter.ToUInt32(data, off + 36);
+
+                string name = Encoding.ASCII.GetString(data, off, 8).TrimEnd('\0');
+                int clampedSize = rawPtr < (uint)data.Length
+                    ? (int)Math.Min(rawSize, (uint)data.Length - rawPtr)
+                    : 0;
+                allSections.Add(new PeSectionRange
+                {
+                    Name = name,
+                    HeaderOffset = off,
+                    VirtualAddress = virtAddr,
+                    VirtualSize = virtSize,
+                    RawOffset = (int)rawPtr,
+                    RawSize = clampedSize,
+                    Characteristics = chars
+                });
+            }
+            return allSections.Count > 0;
+        }
+
+        private static int PeRvaToRaw(List<PeSectionRange> sections, uint rva)
+        {
+            for (int i = 0; i < sections.Count; i++)
+            {
+                var s = sections[i];
+                uint span = Math.Max(s.VirtualSize, (uint)s.RawSize);
+                if (rva >= s.VirtualAddress && rva < s.VirtualAddress + span)
+                {
+                    uint delta = rva - s.VirtualAddress;
+                    if (delta < (uint)s.RawSize)
+                        return s.RawOffset + (int)delta;
+                    return -1;
+                }
+            }
+            return -1;
+        }
+
+        private static bool PeRawToRva(List<PeSectionRange> sections, int raw, out uint rva)
+        {
+            for (int i = 0; i < sections.Count; i++)
+            {
+                var s = sections[i];
+                if (raw >= s.RawOffset && raw < s.RawOffset + s.RawSize)
+                {
+                    rva = s.VirtualAddress + (uint)(raw - s.RawOffset);
+                    return true;
+                }
+            }
+            rva = 0;
+            return false;
+        }
+
+        private static bool IsRvaInExecutableSection(List<PeSectionRange> sections, uint rva, int minRemainingBytes)
+        {
+            for (int i = 0; i < sections.Count; i++)
+            {
+                var s = sections[i];
+                if ((s.Characteristics & 0x20000000U) == 0 || s.RawSize <= 0) continue;
+                if (rva >= s.VirtualAddress && rva + (uint)minRemainingBytes <= s.VirtualAddress + (uint)s.RawSize)
+                    return true;
+            }
+            return false;
+        }
+
+        private static int FindBytesExact(byte[] data, int start, int length, byte[] needle, int stride)
+        {
+            if (needle == null || needle.Length == 0 || length < needle.Length) return -1;
+            int end = start + length - needle.Length;
+            byte b0 = needle[0];
+            for (int i = start; i <= end; i += stride)
+            {
+                if (data[i] != b0) continue;
+                bool ok = true;
+                for (int j = 1; j < needle.Length; j++)
+                {
+                    if (data[i + j] != needle[j]) { ok = false; break; }
+                }
+                if (ok) return i;
+            }
+            return -1;
         }
 
         private static List<PeSectionRange> GetExecutableSections(byte[] data)
@@ -722,11 +856,258 @@ namespace NovaFSR
                         VirtualAddress = virtAddr,
                         VirtualSize = virtSize,
                         RawOffset = (int)rawPtr,
-                        RawSize = clampedSize
+                        RawSize = clampedSize,
+                        Characteristics = chars
                     });
                 }
             }
             return sections;
+        }
+
+        // P4: FSR 4.1.2 Lite (FSR4L-i8) Model Override
+        //   Full provider CanProvide(): xor al, al; ret (return false)
+        //   Lite provider CanProvide(): test rdx, rdx; setne al; ret (return device != nullptr)
+        private static readonly byte[] Fsr4FullDisableBytes = new byte[] { 0x32, 0xC0, 0xC3 };
+        private static readonly byte[] Fsr4LiteAllowBytes = new byte[] { 0x48, 0x85, 0xD2, 0x0F, 0x95, 0xC0, 0xC3 };
+
+        private static bool ResolveMsvcRttiVtablesBatch(
+            byte[] data,
+            ulong imageBase,
+            List<PeSectionRange> allSections,
+            string[] rttiNames,
+            out int[] vtableRaws)
+        {
+            int count = rttiNames.Length;
+            vtableRaws = new int[count];
+            uint[] tdRvas = new uint[count];
+            for (int i = 0; i < count; i++) vtableRaws[i] = -1;
+
+            // Step 1: Locate TypeDescriptor strings in .data (tiny ~700KB) first, then .rdata fallback
+            int foundTd = 0;
+            for (int i = 0; i < count; i++)
+            {
+                byte[] nameBytes = Encoding.ASCII.GetBytes(rttiNames[i] + "\0");
+                int namePos = -1;
+                for (int pass = 0; pass < 2 && namePos < 0; pass++)
+                {
+                    string targetSec = (pass == 0) ? ".data" : ".rdata";
+                    for (int sIdx = 0; sIdx < allSections.Count; sIdx++)
+                    {
+                        var s = allSections[sIdx];
+                        if (s.RawSize <= 0 || !string.Equals(s.Name, targetSec, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        int hit = FindBytesExact(data, s.RawOffset, s.RawSize, nameBytes, 1);
+                        if (hit >= 16)
+                        {
+                            namePos = hit;
+                            break;
+                        }
+                    }
+                }
+                if (namePos >= 16)
+                {
+                    uint rva;
+                    if (PeRawToRva(allSections, namePos - 16, out rva))
+                    {
+                        tdRvas[i] = rva;
+                        foundTd++;
+                    }
+                }
+            }
+            if (foundTd == 0) return false;
+
+            // Step 2: Single pass over .rdata (4-byte aligned) to resolve all CompleteObjectLocators at once
+            ulong[] colVas = new ulong[count];
+            int foundCol = 0;
+            for (int sIdx = 0; sIdx < allSections.Count; sIdx++)
+            {
+                var s = allSections[sIdx];
+                if (s.RawSize < 24 || !string.Equals(s.Name, ".rdata", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                int start = s.RawOffset;
+                int end = start + s.RawSize - 12;
+                uint vaBase = s.VirtualAddress;
+                for (int pos = start + 12; pos <= end; pos += 4)
+                {
+                    uint val = BitConverter.ToUInt32(data, pos);
+                    for (int k = 0; k < count; k++)
+                    {
+                        if (colVas[k] != 0 || tdRvas[k] == 0 || val != tdRvas[k]) continue;
+
+                        int colRaw = pos - 12;
+                        if (colRaw < start || colRaw + 24 > start + s.RawSize) continue;
+                        uint sig = BitConverter.ToUInt32(data, colRaw);
+                        uint offset = BitConverter.ToUInt32(data, colRaw + 4);
+                        uint pself = BitConverter.ToUInt32(data, colRaw + 20);
+                        uint colRva = vaBase + (uint)(colRaw - start);
+                        if (sig == 1 && offset == 0 && pself == colRva)
+                        {
+                            colVas[k] = imageBase + colRva;
+                            foundCol++;
+                        }
+                    }
+                    if (foundCol == foundTd) break;
+                }
+            }
+            if (foundCol == 0) return false;
+
+            // Step 3: Single pass over .rdata (8-byte aligned) to resolve all vtable[-1] -> colVa pointers at once
+            int foundVt = 0;
+            for (int sIdx = 0; sIdx < allSections.Count; sIdx++)
+            {
+                var s = allSections[sIdx];
+                if (s.RawSize < 40 || !string.Equals(s.Name, ".rdata", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                int start = s.RawOffset;
+                int end = start + s.RawSize - 40;
+                for (int pos = start; pos <= end; pos += 8)
+                {
+                    ulong val = BitConverter.ToUInt64(data, pos);
+                    for (int k = 0; k < count; k++)
+                    {
+                        if (vtableRaws[k] >= 0 || colVas[k] == 0 || val != colVas[k]) continue;
+                        vtableRaws[k] = pos + 8;
+                        foundVt++;
+                    }
+                    if (foundVt == foundCol) break;
+                }
+            }
+
+            return foundVt > 0;
+        }
+
+        /// <summary>
+        /// Dynamically locates FSR 4.1.2 Full & Lite providers via MSVC x64 RTTI vtables (zero hardcoded offsets),
+        /// cross-verifying that all providers share ffxProvider_FSR4_Common::CreateContext (vtable slot 3) before
+        /// exposing slot 2 (CanProvide) for forcing the lightweight SM 6.4 FSR4L-i8 model on all AMD GPUs.
+        /// </summary>
+        private static Fsr4LiteModelSite ScanFsr4LiteModel(byte[] data)
+        {
+            var site = new Fsr4LiteModelSite
+            {
+                Available = false,
+                AlreadyPatched = false,
+                Entries = new List<Fsr4LiteProviderPatchEntry>(),
+                StatusSummary = "当前驱动不包含 FSR 4.1.2 Lite 模型"
+            };
+
+            ulong imageBase;
+            List<PeSectionRange> allSections;
+            if (!ParsePe64Layout(data, out imageBase, out allSections))
+                return site;
+
+            var specs = new[]
+            {
+                Tuple.Create(".?AVffxProvider_FSR4Lite_Int8@@", "FSR4Lite_Int8", true),
+                Tuple.Create(".?AVffxProvider_FSR4@@", "FSR4_FP8", false),
+                Tuple.Create(".?AVffxProvider_FSR4_Int8@@", "FSR4_Int8", false),
+                Tuple.Create(".?AVffxProvider_FSR4_Int8_Navi2@@", "FSR4_Int8_Navi2", false)
+            };
+
+            string[] rttiNames = new string[specs.Length];
+            for (int i = 0; i < specs.Length; i++) rttiNames[i] = specs[i].Item1;
+
+            int[] vtRaws;
+            if (!ResolveMsvcRttiVtablesBatch(data, imageBase, allSections, rttiNames, out vtRaws))
+                return site;
+
+            ulong commonCreateCtxVa = 0;
+            uint liteCanProvideRva = 0;
+            bool hasLite = false;
+            int fullCount = 0;
+
+            for (int i = 0; i < specs.Length; i++)
+            {
+                string shortName = specs[i].Item2;
+                bool isLite = specs[i].Item3;
+                int vtRaw = vtRaws[i];
+
+                if (vtRaw < 0)
+                {
+                    if (isLite) return site; // Driver has no FSR 4.1.2 Lite model
+                    continue;
+                }
+
+                ulong fn0 = BitConverter.ToUInt64(data, vtRaw + 0);
+                ulong fn1 = BitConverter.ToUInt64(data, vtRaw + 8);
+                ulong fn2 = BitConverter.ToUInt64(data, vtRaw + 16); // CanProvide
+                ulong fn3 = BitConverter.ToUInt64(data, vtRaw + 24); // ffxProvider_FSR4_Common::CreateContext
+                if (fn0 <= imageBase || fn1 <= imageBase || fn2 <= imageBase || fn3 <= imageBase)
+                    return site;
+
+                uint rva0 = (uint)(fn0 - imageBase);
+                uint rva1 = (uint)(fn1 - imageBase);
+                uint rva2 = (uint)(fn2 - imageBase);
+                uint rva3 = (uint)(fn3 - imageBase);
+                if (!IsRvaInExecutableSection(allSections, rva0, 4) ||
+                    !IsRvaInExecutableSection(allSections, rva1, 4) ||
+                    !IsRvaInExecutableSection(allSections, rva2, 16) ||
+                    !IsRvaInExecutableSection(allSections, rva3, 4))
+                    return site;
+
+                if (isLite)
+                {
+                    commonCreateCtxVa = fn3;
+                    liteCanProvideRva = rva2;
+                    hasLite = true;
+                }
+                else
+                {
+                    // Guard against future vtable layout changes: every FSR4 provider must share Common::CreateContext at slot 3
+                    if (fn3 != commonCreateCtxVa)
+                    {
+                        site.StatusSummary = "驱动虚表结构已变更，已安全禁用 Lite 切换";
+                        return site;
+                    }
+                    if (rva2 == liteCanProvideRva)
+                    {
+                        site.StatusSummary = "驱动 CanProvide 入口重叠，已安全禁用 Lite 切换";
+                        return site;
+                    }
+                    fullCount++;
+                }
+
+                int canProvideRaw = PeRvaToRaw(allSections, rva2);
+                if (canProvideRaw < 0 || canProvideRaw + 16 > data.Length)
+                    return site;
+
+                bool entryPatched = isLite
+                    ? BytesMatchAt(data, canProvideRaw, Fsr4LiteAllowBytes)
+                    : BytesMatchAt(data, canProvideRaw, Fsr4FullDisableBytes);
+
+                site.Entries.Add(new Fsr4LiteProviderPatchEntry
+                {
+                    ProviderName = shortName,
+                    IsLite = isLite,
+                    CanProvideRva = rva2,
+                    CanProvideRaw = canProvideRaw,
+                    AlreadyPatched = entryPatched
+                });
+            }
+
+            if (!hasLite || fullCount == 0)
+                return site;
+
+            int patchedCount = 0;
+            for (int i = 0; i < site.Entries.Count; i++)
+                if (site.Entries[i].AlreadyPatched) patchedCount++;
+
+            if (patchedCount > 0 && patchedCount < site.Entries.Count)
+            {
+                site.Available = false;
+                site.AlreadyPatched = false;
+                site.StatusSummary = "检测到不完整的 Lite 补丁状态，请先恢复原版驱动";
+                return site;
+            }
+
+            site.Available = true;
+            site.AlreadyPatched = (patchedCount == site.Entries.Count);
+            site.StatusSummary = site.AlreadyPatched
+                ? string.Format("已生效（强制 FSR4L-i8 · 屏蔽 {0} 个满血入口）", fullCount)
+                : string.Format("就绪（FSR4L-i8 @ 0x{0:X} · 共 {1} 个入口）", liteCanProvideRva, site.Entries.Count);
+            return site;
         }
 
         /// <summary>
@@ -1085,6 +1466,7 @@ namespace NovaFSR
                     if (candidates.Count == 1)
                     {
                         var crashFix = ScanDeltaForceCrashFix(data, execSections);
+                        var liteModel = ScanFsr4LiteModel(data);
                         foreach (var kv in candidates)
                         {
                             bool alreadyPatched = kv.Value.Item1;
@@ -1098,6 +1480,7 @@ namespace NovaFSR
                                 OriginalBytes = origBytes,
                                 PatchedBytes = patchBytes,
                                 CrashFix = crashFix,
+                                LiteModel = liteModel,
                                 Message = string.Format("{0} · {1} 节偏移 0x{2:X}", rule.Name, secName, kv.Key)
                             };
                         }
@@ -1235,8 +1618,8 @@ namespace NovaFSR
             }
         }
 
-        // ==================== Apply Temporary Patch (P2 PublicKey + P3 DeltaForce PPTZeroCopy Fix) ====================
-        public static OperationResult ApplyPatch(AmdGpuInfo gpu, bool enableBootSelfHeal, bool enableDeltaForceCrashFix = true)
+        // ==================== Apply Temporary Patch (P2 PublicKey + P3 DeltaForce Fix + P4 FSR 4.1.2 Lite) ====================
+        public static OperationResult ApplyPatch(AmdGpuInfo gpu, bool enableBootSelfHeal, bool enableDeltaForceCrashFix = true, bool enableFsr4LiteModel = false)
         {
             if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath) || !File.Exists(gpu.AmdxcffxPath))
                 return OperationResult.Fail("未找到有效的 amdxcffx64.dll 文件。");
@@ -1318,6 +1701,10 @@ namespace NovaFSR
 
             // 6. Save pending recovery state & arm SYSTEM boot recovery task BEFORE mutating the file
             bool applyCrashFix = enableDeltaForceCrashFix && scan.CrashFix != null && scan.CrashFix.Available && !scan.CrashFix.AlreadyPatched;
+            bool applyLiteModel = enableFsr4LiteModel && scan.LiteModel != null && scan.LiteModel.Available && !scan.LiteModel.AlreadyPatched;
+            string ruleSummary = scan.RuleName;
+            if (applyCrashFix) ruleSummary += " + 三角洲防闪退(P3)";
+            if (applyLiteModel) ruleSummary += " + FSR 4.1.2 Lite(P4)";
             var state = new GuardState
             {
                 PendingRecovery = true,
@@ -1330,7 +1717,7 @@ namespace NovaFSR
                 OriginalSddl = origSddl,
                 BackupRelPath = backupRelPath,
                 PatchOffset = scan.PatchOffset,
-                RuleName = applyCrashFix ? (scan.RuleName + " + 三角洲防闪退(P3)") : scan.RuleName,
+                RuleName = ruleSummary,
                 PatchedAtUtc = DateTime.UtcNow.ToString("o"),
                 BootTaskArmed = false
             };
@@ -1398,6 +1785,17 @@ namespace NovaFSR
                         }
                     }
 
+                    // Write P4 (Force FSR 4.1.2 Lite SM 6.4 model for all AMD GPUs: disable full providers & allow FSR4Lite_Int8)
+                    if (applyLiteModel)
+                    {
+                        foreach (var entry in scan.LiteModel.Entries)
+                        {
+                            byte[] patchData = entry.IsLite ? Fsr4LiteAllowBytes : Fsr4FullDisableBytes;
+                            fs.Seek(entry.CanProvideRaw, SeekOrigin.Begin);
+                            fs.Write(patchData, 0, patchData.Length);
+                        }
+                    }
+
                     // Recalculate and update PE OptionalHeader.CheckSum for image header consistency
                     int csOff;
                     uint newCs;
@@ -1429,12 +1827,13 @@ namespace NovaFSR
                 try { NativeWin32.ApplyFileSddl(targetPath, origSddl); } catch { }
             }
 
-            // 8. Verify post-patch hash and bytes (both P2 and P3 if enabled)
+            // 8. Verify post-patch hash and bytes (P2, P3 and P4 if enabled)
             string newSha = ComputeSha256(targetPath);
             var postScan = ScanAmdxcffx(targetPath);
             bool crashFixOk = !applyCrashFix || (postScan.CrashFix != null && postScan.CrashFix.AlreadyPatched);
+            bool liteModelOk = !applyLiteModel || (postScan.LiteModel != null && postScan.LiteModel.AlreadyPatched);
             if (string.Equals(newSha, origSha, StringComparison.OrdinalIgnoreCase) ||
-                postScan.State != PatchScanState.Patched || !crashFixOk)
+                postScan.State != PatchScanState.Patched || !crashFixOk || !liteModelOk)
             {
                 RestoreOriginal(false);
                 return OperationResult.Fail("补丁写入后校验未通过，已自动回滚至官方原版。");
@@ -1442,11 +1841,17 @@ namespace NovaFSR
 
             state.PatchedSha256 = newSha;
             SaveState(state);
-            AppendLog("guard.log", string.Format("Applied patch P2=0x{0:X}, P3_CrashFix={1} -> {2} | BootTask={3}",
-                scan.PatchOffset, applyCrashFix, targetPath, state.BootTaskArmed));
+            AppendLog("guard.log", string.Format("Applied patch P2=0x{0:X}, P3_CrashFix={1}, P4_Fsr4Lite={2} -> {3} | BootTask={4}",
+                scan.PatchOffset, applyCrashFix, applyLiteModel, targetPath, state.BootTaskArmed));
+
+            var extras = new List<string>();
+            if (applyCrashFix) extras.Add("三角洲防闪退内核修复");
+            if (applyLiteModel) extras.Add("FSR 4.1.2 Lite 高性能模型");
+            else if (enableFsr4LiteModel) extras.Add("当前驱动不含 4.1.2 Lite，已使用默认模型");
+            string extraText = extras.Count > 0 ? ("（" + string.Join(" · ", extras.ToArray()) + "）") : "";
 
             return OperationResult.Ok(string.Format("FSR 4 补丁已生效{0}{1}",
-                applyCrashFix ? "（已注入三角洲防闪退内核修复）" : "",
+                extraText,
                 state.BootTaskArmed ? "，重启自愈已就绪。" : "。"));
         }
 
@@ -2127,6 +2532,98 @@ namespace NovaFSR
             catch { }
         }
 
+        // ==================== FSR 4 Upscaler Watermark (MLSR-WATERMARK Env Var) ====================
+        private const string WatermarkEnvName = "MLSR-WATERMARK";
+        private const string MachineEnvRegPath = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        private const string UserEnvRegPath = @"Environment";
+
+        public static bool IsFsr4WatermarkEnabled()
+        {
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(MachineEnvRegPath))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue(WatermarkEnvName);
+                        if (v != null && !string.IsNullOrEmpty(Convert.ToString(v)))
+                            return true;
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(UserEnvRegPath))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue(WatermarkEnvName);
+                        if (v != null && !string.IsNullOrEmpty(Convert.ToString(v)))
+                            return true;
+                    }
+                }
+            }
+            catch { }
+
+            return false;
+        }
+
+        public static OperationResult SetFsr4WatermarkEnabled(bool enable)
+        {
+            try
+            {
+                if (enable)
+                {
+                    using (var key = Registry.LocalMachine.CreateSubKey(MachineEnvRegPath))
+                    {
+                        if (key == null)
+                            return OperationResult.Fail("无法打开系统环境变量注册表键。");
+                        key.SetValue(WatermarkEnvName, "1", RegistryValueKind.String);
+                    }
+                    // Also clean any stale user-level override so disabling later is always single-source clean
+                    try
+                    {
+                        using (var ukey = Registry.CurrentUser.OpenSubKey(UserEnvRegPath, true))
+                        {
+                            if (ukey != null) ukey.DeleteValue(WatermarkEnvName, false);
+                        }
+                    }
+                    catch { }
+                }
+                else
+                {
+                    // Must DELETE the variable completely; amdxcffx64.dll checks presence via getenv_s length != 0
+                    using (var key = Registry.LocalMachine.OpenSubKey(MachineEnvRegPath, true))
+                    {
+                        if (key != null) key.DeleteValue(WatermarkEnvName, false);
+                    }
+                    try
+                    {
+                        using (var ukey = Registry.CurrentUser.OpenSubKey(UserEnvRegPath, true))
+                        {
+                            if (ukey != null) ukey.DeleteValue(WatermarkEnvName, false);
+                        }
+                    }
+                    catch { }
+                }
+
+                // Update current process environment and notify Explorer / newly launched processes
+                try { Environment.SetEnvironmentVariable(WatermarkEnvName, enable ? "1" : null, EnvironmentVariableTarget.Process); } catch { }
+                NativeWin32.BroadcastEnvironmentChange();
+
+                AppendLog("guard.log", "Fsr4Watermark=" + enable);
+                return OperationResult.Ok(enable
+                    ? "已开启 FSR 4 超分水印（MLSR-WATERMARK=1）。完全不修改游戏文件；请重启游戏启动器与游戏，开启 FSR 后即可看到当前模型标识（如 FSR4-i8-2 / FSR4L-i8）。"
+                    : "已关闭 FSR 4 超分水印（已彻底移除 MLSR-WATERMARK）。重启游戏后水印消失。");
+            }
+            catch (Exception ex)
+            {
+                return OperationResult.Fail("修改超分水印环境变量失败：" + ex.Message);
+            }
+        }
+
         // ==================== Anti-Crash Utilities (Shader Cache & TDR Timeout) ====================
         public static ShaderCacheCleanResult ClearAmdShaderCaches()
         {
@@ -2234,7 +2731,7 @@ namespace NovaFSR
             sb.AppendLine("OS: " + Environment.OSVersion + " | 64Bit: " + Environment.Is64BitOperatingSystem + " | Admin: " + NativeWin32.IsAdministrator());
             sb.AppendLine("ExePath: " + ExePath);
             sb.AppendLine("PersistentDataDir: " + PersistentDataDir);
-            sb.AppendLine("BootTaskArmed: " + IsBootRecoveryTaskArmed() + " | TdrDelay: " + GetTdrDelaySeconds() + "s | WuBlocked: " + CheckDriverAutoUpdateStatus().WuDriverUpdatesBlocked);
+            sb.AppendLine("BootTaskArmed: " + IsBootRecoveryTaskArmed() + " | TdrDelay: " + GetTdrDelaySeconds() + "s | WuBlocked: " + CheckDriverAutoUpdateStatus().WuDriverUpdatesBlocked + " | Watermark: " + IsFsr4WatermarkEnabled());
 
             var state = LoadState();
             sb.AppendLine("GuardState: " + (state == null ? "NONE" : string.Format("Pending={0}, Target={1}, Backup={2}, PatchedAt={3}",
@@ -2256,6 +2753,8 @@ namespace NovaFSR
                 sb.AppendLine("    Scan: " + (g.Scan != null ? (g.Scan.State + " | " + g.Scan.Message) : "null"));
                 if (g.Scan != null && g.Scan.CrashFix != null)
                     sb.AppendLine("    CrashFix: Avail=" + g.Scan.CrashFix.Available + " | Patched=" + g.Scan.CrashFix.AlreadyPatched);
+                if (g.Scan != null && g.Scan.LiteModel != null)
+                    sb.AppendLine("    Fsr4Lite: Avail=" + g.Scan.LiteModel.Available + " | Patched=" + g.Scan.LiteModel.AlreadyPatched + " | " + g.Scan.LiteModel.StatusSummary);
             }
 
             var dxgiList = NativeWin32.QueryDxgiAdapterSummaries();

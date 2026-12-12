@@ -85,9 +85,12 @@ namespace NovaFSR
 
         private CheckBox _chkBootSelfHeal;
         private CheckBox _chkDeltaForceFix;
+        private CheckBox _chkFsr4Lite;
         private Button _btnCleanCache;
         private TextBlock _txtTdrStatus;
         private Button _btnToggleTdr;
+        private TextBlock _txtWatermarkStatus;
+        private Button _btnToggleWatermark;
 
         private ComboBox _cmbGpu;
         private TextBlock _txtWuStatus;
@@ -116,9 +119,9 @@ namespace NovaFSR
 
             Title = "NovaFSR";
             Width = 860;
-            Height = 780;
+            Height = 815;
             MinWidth = 780;
-            MinHeight = 680;
+            MinHeight = 700;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             FontFamily = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI");
             Background = _bgCanvas;
@@ -515,13 +518,34 @@ namespace NovaFSR
         {
             var card = CreateSteamCard();
             var sp = new StackPanel();
-            sp.Children.Add(CreateCardTitle("稳定性与防闪退", "减少游戏内崩溃、掉驱动与缓存冲突"));
+            sp.Children.Add(CreateCardTitle("补丁选项与防闪退", "模型切换、内核防闪退与缓存维护"));
 
             _chkDeltaForceFix = CreateSteamToggle("三角洲行动防闪退内核修复（推荐）", _settings.EnableDeltaForceCrashFix);
             _chkDeltaForceFix.Margin = new Thickness(0, 10, 0, 5);
-            _chkDeltaForceFix.Checked += (s, e) => { _settings.EnableDeltaForceCrashFix = true; DriverEngine.SaveSettings(_settings); };
-            _chkDeltaForceFix.Unchecked += (s, e) => { _settings.EnableDeltaForceCrashFix = false; DriverEngine.SaveSettings(_settings); };
+            _chkDeltaForceFix.Checked += (s, e) => { _settings.EnableDeltaForceCrashFix = true; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
+            _chkDeltaForceFix.Unchecked += (s, e) => { _settings.EnableDeltaForceCrashFix = false; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
             sp.Children.Add(_chkDeltaForceFix);
+
+            _chkFsr4Lite = CreateSteamToggle("使用 FSR 4.1.2 Lite 高性能模型（全系提帧）", _settings.EnableFsr4LiteModel);
+            _chkFsr4Lite.Margin = new Thickness(0, 4, 0, 5);
+            _chkFsr4Lite.ToolTip = "将驱动默认升频模型强制切换为轻量版 FSR 4.1.2 Lite (FSR4L-i8)，RX 6000 / 7000 / 9000 全系可用，大幅降低升频耗时以提升帧数。";
+            _chkFsr4Lite.Checked += (s, e) =>
+            {
+                _settings.EnableFsr4LiteModel = true;
+                DriverEngine.SaveSettings(_settings);
+                if (IsCurrentGpuPatched())
+                    Log("已勾选 FSR 4.1.2 Lite 高性能模型：请先点击「恢复原版驱动」，再重新启用补丁以生效。");
+                UpdateHeroUi();
+            };
+            _chkFsr4Lite.Unchecked += (s, e) =>
+            {
+                _settings.EnableFsr4LiteModel = false;
+                DriverEngine.SaveSettings(_settings);
+                if (IsCurrentGpuPatched())
+                    Log("已取消 FSR 4.1.2 Lite 开关：请先点击「恢复原版驱动」，再重新启用补丁以切回默认完整模型。");
+                UpdateHeroUi();
+            };
+            sp.Children.Add(_chkFsr4Lite);
 
             _chkBootSelfHeal = CreateSteamToggle("黑屏 / 掉驱动重启后自动恢复原版驱动", _settings.EnableBootSelfHeal);
             _chkBootSelfHeal.Margin = new Thickness(0, 4, 0, 10);
@@ -568,6 +592,30 @@ namespace NovaFSR
             tdrGrid.Children.Add(_btnToggleTdr);
             tdrBox.Child = tdrGrid;
             sp.Children.Add(tdrBox);
+
+            // FSR 4 Upscaler Watermark row (MLSR-WATERMARK env var, zero game file modification)
+            var wmBox = CreateInnerRow();
+            wmBox.Margin = new Thickness(0, 8, 0, 0);
+            wmBox.ToolTip = "通过 AMD 驱动内置环境变量 MLSR-WATERMARK 在游戏画面显示当前超分模型（如 FSR4-i8-2 / FSR4L-i8），不修改游戏文件，重启游戏后生效。";
+            var wmGrid = new Grid();
+            wmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            wmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _txtWatermarkStatus = new TextBlock
+            {
+                Text = "超分模型水印：检测中",
+                FontSize = 12,
+                Foreground = _textPrimary,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            _btnToggleWatermark = CreateSubtleButton("开启水印", 84, 28);
+            _btnToggleWatermark.Click += async (s, e) => await ToggleWatermarkAsync();
+            Grid.SetColumn(_btnToggleWatermark, 1);
+            wmGrid.Children.Add(_txtWatermarkStatus);
+            wmGrid.Children.Add(_btnToggleWatermark);
+            wmBox.Child = wmGrid;
+            sp.Children.Add(wmBox);
 
             sp.Children.Add(new TextBlock
             {
@@ -1415,6 +1463,7 @@ namespace NovaFSR
                 var gpus = await Task.Run(() => DriverEngine.DiscoverAmdGpus());
                 var wu = await Task.Run(() => DriverEngine.CheckDriverAutoUpdateStatus());
                 int tdr = await Task.Run(() => DriverEngine.GetTdrDelaySeconds());
+                bool wmEnabled = await Task.Run(() => DriverEngine.IsFsr4WatermarkEnabled());
 
                 _gpus = gpus;
                 _suppressGpuComboEvent = true;
@@ -1452,6 +1501,8 @@ namespace NovaFSR
                 _txtTdrStatus.Text = string.Format("驱动超时：{0}s", tdr);
                 _btnToggleTdr.Content = tdrExtended ? "恢复默认" : "放宽至 8s";
                 _btnToggleTdr.Tag = tdrExtended;
+
+                UpdateWatermarkUi(wmEnabled);
 
                 UpdateHeroUi();
                 UpdateSpoofUi();
@@ -1867,13 +1918,47 @@ namespace NovaFSR
             if (isPatched)
             {
                 bool cfActive = g.Scan != null && g.Scan.CrashFix != null && g.Scan.CrashFix.AlreadyPatched;
-                SetHeroStatus(cfActive ? "补丁+防闪退生效" : "补丁生效中", _amberBg, _amberFg,
-                    cfActive ? "FSR 4 与三角洲防闪退已启用" : "FSR 4 补丁已启用（未含防闪退修复）");
+                bool liteAvail = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
+                bool liteActive = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched;
+
+                string pillLabel;
+                string heroHeadline;
+                if (liteActive && cfActive)
+                {
+                    pillLabel = "Lite+防闪退生效";
+                    heroHeadline = "FSR 4.1.2 Lite 与三角洲防闪退已启用";
+                }
+                else if (liteActive)
+                {
+                    pillLabel = "Lite 补丁生效";
+                    heroHeadline = "FSR 4.1.2 Lite 高性能补丁已启用";
+                }
+                else if (cfActive)
+                {
+                    pillLabel = "补丁+防闪退生效";
+                    heroHeadline = "FSR 4 与三角洲防闪退已启用";
+                }
+                else
+                {
+                    pillLabel = "补丁生效中";
+                    heroHeadline = "FSR 4 补丁已启用（未含防闪退修复）";
+                }
+
+                SetHeroStatus(pillLabel, _amberBg, _amberFg, heroHeadline);
                 _btnApplyPatch.Visibility = Visibility.Collapsed;
                 _btnRestorePatch.Visibility = Visibility.Visible;
                 _btnRestorePatch.Content = "恢复原版驱动";
                 _btnRestorePatch.IsEnabled = !_isBusy;
-                if (!cfActive && hasPending)
+
+                bool wantLite = _chkFsr4Lite != null && _chkFsr4Lite.IsChecked == true;
+                if ((hasPending || _hasRecoverableBackup) && liteAvail && wantLite != liteActive)
+                {
+                    _recoveryBanner.Visibility = Visibility.Visible;
+                    _recoveryBannerText.Text = wantLite
+                        ? "已勾选 FSR 4.1.2 Lite 高性能模型，请先点击右侧恢复原版驱动，再重新启用即可切换生效。"
+                        : "已取消勾选 FSR 4.1.2 Lite，请先点击右侧恢复原版驱动，再重新启用即可切回默认完整模型。";
+                }
+                else if (!cfActive && hasPending)
                 {
                     _recoveryBanner.Visibility = Visibility.Visible;
                     _recoveryBannerText.Text = "检测到旧版补丁（未含三角洲防闪退修复），请先恢复原版后再重新启用。";
@@ -1883,7 +1968,10 @@ namespace NovaFSR
             {
                 SetHeroStatus("官方原版", _greenBg, _greenFg, sigValid ? "官方原版驱动（签名完整）" : "原版驱动已就绪");
                 _btnApplyPatch.Visibility = Visibility.Visible;
-                _btnApplyPatch.Content = "启用 FSR 4 补丁";
+                _btnApplyPatch.Content = (_chkFsr4Lite != null && _chkFsr4Lite.IsChecked == true &&
+                    g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available)
+                    ? "启用 FSR 4 Lite"
+                    : "启用 FSR 4 补丁";
                 _btnApplyPatch.IsEnabled = !_isBusy;
                 _btnRestorePatch.Visibility = Visibility.Collapsed;
             }
@@ -1906,13 +1994,27 @@ namespace NovaFSR
                 }
             }
 
+            if (_chkFsr4Lite != null)
+            {
+                bool liteSupported = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
+                _chkFsr4Lite.Content = (g.Scan != null && (isPatched || isPatchable) && !liteSupported)
+                    ? "使用 FSR 4.1.2 Lite 高性能模型（当前驱动未包含）"
+                    : "使用 FSR 4.1.2 Lite 高性能模型（全系提帧）";
+            }
+
             string signerText = g.Signature != null && !string.IsNullOrEmpty(g.Signature.SignerCommonName)
                 ? g.Signature.SignerCommonName
                 : (g.Signature != null ? g.Signature.StatusText : "未知");
 
+            string modelTag = "";
+            if (isPatched && g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched)
+                modelTag = "  ·  模型：4.1.2 Lite (FSR4L-i8)";
+            else if (isPatchable && g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available)
+                modelTag = "  ·  支持 4.1.2 Lite";
+
             _gpuMetaLine.Text = string.Format("显卡：{0}  ·  驱动 {1}", g.DisplayName, g.ShownDriverVersion);
-            _dllMetaLine.Text = string.Format("组件：amdxcffx64.dll v{0}  ·  签名：{1} ({2})",
-                g.FileVersion, sigValid ? "有效" : "暂失效", signerText);
+            _dllMetaLine.Text = string.Format("组件：amdxcffx64.dll v{0}  ·  签名：{1} ({2}){3}",
+                g.FileVersion, sigValid ? "有效" : "暂失效", signerText, modelTag);
 
             _bootStateCaption.Text = bootTaskArmed
                 ? "重启自愈任务：已挂载（重启自动还原）"
@@ -1942,10 +2044,15 @@ namespace NovaFSR
             {
                 bool enableBoot = _chkBootSelfHeal.IsChecked == true;
                 bool enableCrashFix = _chkDeltaForceFix.IsChecked == true;
+                bool enableLite = _chkFsr4Lite != null && _chkFsr4Lite.IsChecked == true;
                 var gpu = _selectedGpu;
 
-                Log("正在备份原版驱动、写入 FSR 4" + (enableCrashFix ? " 与三角洲防闪退修复" : "") + " 并重算 PE 校验和...");
-                var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix));
+                var descParts = new List<string>();
+                if (enableCrashFix) descParts.Add("三角洲防闪退修复");
+                if (enableLite) descParts.Add("FSR 4.1.2 Lite 高性能模型");
+                string descExtra = descParts.Count > 0 ? (" 与" + string.Join("、", descParts.ToArray())) : "";
+                Log("正在备份原版驱动、写入 FSR 4" + descExtra + " 并重算 PE 校验和...");
+                var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix, enableLite));
                 if (!res.Success)
                 {
                     ShowOperationError("启用失败", res);
@@ -1953,8 +2060,11 @@ namespace NovaFSR
                 else
                 {
                     Log(res.Message);
+                    string cacheHint = enableLite
+                        ? "\n\n提示：首次切换至 FSR 4.1.2 Lite 模型，建议先点击「立即清理」清除 AMD 旧着色器缓存后再进游戏；游玩结束后记得回来点击「恢复原版驱动」。"
+                        : "\n\n建议进游戏后自行重新预热一次着色器；游玩结束后记得回来点击「恢复原版驱动」。";
                     MessageBox.Show(this,
-                        res.Message + "\n\n建议进游戏后自行重新预热一次着色器；游玩结束后记得回来点击「恢复原版驱动」。",
+                        res.Message + cacheHint,
                         "NovaFSR · 启用成功", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
                 await RefreshAllAsync();
@@ -2053,6 +2163,35 @@ namespace NovaFSR
             _txtTdrStatus.Text = string.Format("驱动超时：{0}s", tdr);
             _btnToggleTdr.Content = nowExt ? "恢复默认" : "放宽至 8s";
             _btnToggleTdr.Tag = nowExt;
+        }
+
+        private void UpdateWatermarkUi(bool enabled)
+        {
+            if (_txtWatermarkStatus == null || _btnToggleWatermark == null) return;
+            _txtWatermarkStatus.Text = enabled ? "超分模型水印：已开启" : "超分模型水印：已关闭";
+            _txtWatermarkStatus.Foreground = enabled ? _greenFg : _textPrimary;
+            _btnToggleWatermark.Content = enabled ? "关闭水印" : "开启水印";
+            _btnToggleWatermark.Tag = enabled;
+        }
+
+        private async Task ToggleWatermarkAsync()
+        {
+            bool currentlyEnabled = _btnToggleWatermark.Tag is bool && (bool)_btnToggleWatermark.Tag;
+            bool target = !currentlyEnabled;
+            SetBusy(true);
+            try
+            {
+                var res = await Task.Run(() => DriverEngine.SetFsr4WatermarkEnabled(target));
+                Log(res.Message);
+                bool actual = await Task.Run(() => DriverEngine.IsFsr4WatermarkEnabled());
+                UpdateWatermarkUi(actual);
+                MessageBox.Show(this, res.Message, "FSR 4 超分模型水印", MessageBoxButton.OK,
+                    res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+            finally
+            {
+                SetBusy(false);
+            }
         }
 
         private void ToggleWuDriverUpdate()
@@ -2163,12 +2302,14 @@ namespace NovaFSR
                 if (_btnApplyPatch != null) _btnApplyPatch.IsEnabled = false;
                 if (_btnRestorePatch != null) _btnRestorePatch.IsEnabled = false;
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = false;
+                if (_btnToggleWatermark != null) _btnToggleWatermark.IsEnabled = false;
                 if (_btnSpoofApply != null) _btnSpoofApply.IsEnabled = false;
                 if (_btnSpoofRestore != null) _btnSpoofRestore.IsEnabled = false;
             }
             else
             {
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = true;
+                if (_btnToggleWatermark != null) _btnToggleWatermark.IsEnabled = true;
                 if (_selectedGpu != null || _gpus.Count == 0)
                     UpdateHeroUi();
                 UpdateSpoofUi();

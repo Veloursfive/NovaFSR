@@ -977,5 +977,30 @@ namespace NovaFSR
             }
             return list;
         }
+
+        // ==================== Environment Variable Change Broadcast (Non-Blocking) ====================
+        private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+        private const uint WM_SETTINGCHANGE = 0x001A;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr SendMessageTimeoutW(
+            IntPtr hWnd,
+            uint Msg,
+            UIntPtr wParam,
+            string lParam,
+            uint fuFlags,
+            uint uTimeout,
+            out UIntPtr lpdwResult);
+
+        public static void BroadcastEnvironmentChange()
+        {
+            try
+            {
+                UIntPtr result;
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, UIntPtr.Zero, "Environment", SMTO_ABORTIFHUNG, 500, out result);
+            }
+            catch { }
+        }
     }
 }

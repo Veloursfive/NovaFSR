@@ -9,8 +9,8 @@ using System.Windows;
 [assembly: AssemblyCompany("时一Five")]
 [assembly: AssemblyProduct("NovaFSR")]
 [assembly: AssemblyCopyright("Copyright © 2026 时一Five")]
-[assembly: AssemblyVersion("1.3.1.0")]
-[assembly: AssemblyFileVersion("1.3.1.0")]
+[assembly: AssemblyVersion("1.3.2.0")]
+[assembly: AssemblyFileVersion("1.3.2.0")]
 
 namespace NovaFSR
 {
@@ -83,6 +83,7 @@ namespace NovaFSR
             Console.WriteLine("IsAdmin: " + NativeWin32.IsAdministrator());
             Console.WriteLine("BootTaskArmed: " + DriverEngine.IsBootRecoveryTaskArmed());
             Console.WriteLine("TdrDelaySeconds: " + DriverEngine.GetTdrDelaySeconds());
+            Console.WriteLine("Fsr4Watermark: " + DriverEngine.IsFsr4WatermarkEnabled());
 
             var wu = DriverEngine.CheckDriverAutoUpdateStatus();
             Console.WriteLine("WuDriverUpdatesBlocked: " + wu.WuDriverUpdatesBlocked);
@@ -104,6 +105,9 @@ namespace NovaFSR
                 if (g.Scan != null && g.Scan.CrashFix != null)
                     Console.WriteLine("    DeltaForceCrashFix: Avail=" + g.Scan.CrashFix.Available +
                         " | Patched=" + g.Scan.CrashFix.AlreadyPatched + " | " + g.Scan.CrashFix.StatusSummary);
+                if (g.Scan != null && g.Scan.LiteModel != null)
+                    Console.WriteLine("    Fsr4LiteModel: Avail=" + g.Scan.LiteModel.Available +
+                        " | Patched=" + g.Scan.LiteModel.AlreadyPatched + " | " + g.Scan.LiteModel.StatusSummary);
                 var sp = GpuSpoofEngine.InspectGpu(g);
                 Console.WriteLine("    GpuSpoof: State=" + sp.State + " | Orig=" + sp.OriginalHardwareName + " | " + sp.Summary);
             }

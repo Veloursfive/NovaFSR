@@ -22,12 +22,18 @@
 - **AMD 独显型号修改（RX 560 伪装）与外部修改检测**：
   - 按 PCI 硬件 ID 与注册表驱动键精确锁定 AMD 独显，自动跳过核显与虚拟显卡；
   - 通过读取系统驱动 INF 溯源真实硬件型号，若检测到已被第三方工具修改将明确提醒先自行还原；
-  - 支持一键还原原型号与「重启显卡驱动」（无需重启电脑即可生效）。
-- **可选 FSR 4.1.2 Lite 高性能模型（P4 补丁，全系提帧）**：
-  - 通过 PE64 MSVC RTTI 动态解析驱动内置的 4 套 FSR 4.1.2 Provider，解除轻量版 SM 6.4 模型（`FSR4L-i8`）的掌机/核显白名单限制；
-  - 勾选后 **RX 6000 / RX 7000 / RX 9000** 全系均可强制切换至 4.1.2 Lite 轻量模型以大幅降低升频耗时、提升游戏帧数，且与 P2/P3 补丁完全兼容、一键恢复零残留。
+  - 支持一键还原原型号与「重启显卡驱动」（无需重启电脑即可生效）；
+  - 自动核验并清理失效的旧 `gpu_spoof.json` 残留记录，修复换卡 / DDU / 外部还原后 PnP 实例 ID 变化导致的状态死锁问题。
+- **三档互斥 FSR 4.1.2 模型切换（标准完整 / P5 Cyboman Exact 加速 / P4 Lite 高性能）**：
+  - **Cyboman Exact 加速（P5 补丁，推荐）**：通过离线 DXIL-IR 重写并外置轻量差量包 `cyboman_exact.pak`，在保持与 AMD 官方 FSR 4.1.2 逐字节一致画质的前提下降低升频 Pass 耗时；自动按硬件 PCI ID 区分 **RX 6000（RDNA 2 / SM 6.4）** 与 **RX 7000（RDNA 3 / SM 6.6）** 独显分包，**RX 9000（FP8 原生）** 及不支持的核显自动安全跳过；
+  - **FSR 4.1.2 Lite 高性能模型（P4 补丁，适合 RX 6000 / 7000 / 核显）**：通过 PE64 MSVC RTTI 动态解析驱动内置的 4 套 FSR 4.1.2 Provider，解除轻量版 SM 6.4 模型（`FSR4L-i8`）的掌机/核显白名单限制以极限提帧（**RX 9000 RDNA 4** 原生运行 FP8 矩阵模型，强切 INT8 Lite 无帧数提升且变糊，界面已加醒目提示，建议使用默认完整模型）；
+  - 三档模式与 P2 公钥放行、P3 三角洲防闪退、模型水印及开机自愈 100% 兼容，一键恢复原版零残留。
 - **一键超分模型水印开关（`MLSR-WATERMARK`）**：
-  - 调用 AMD 驱动原生内置调试环境变量，**完全不修改游戏文件**，重启游戏后即可直观核验当前生效的模型标识（`FSR4` / `FSR4-i8` / `FSR4-i8-2` / `FSR4L-i8`）；关闭时彻底删除环境变量不留残余。
+  - 调用 AMD 驱动原生内置调试环境变量，**完全不修改游戏文件**，重启游戏后即可直观核验当前生效的模型标识：
+    - 标准完整版：`FSR4`（RX 9000 FP8）/ `FSR4-i8`（RX 7000）/ `FSR4-i8-2`（RX 6000）
+    - Cyboman Exact 加速：`FSR4-C8`（RX 7000）/ `FSR4-C8-2`（RX 6000）
+    - FSR 4.1.2 Lite：`FSR4L-i8`
+  - 关闭时彻底删除环境变量不留残余。
 - **实用稳定性工具集与客户端原地一键升级**：
   - 一键清理 AMD 着色器缓存、调整显卡超时阈值（`TdrDelay`）、拦截 Windows Update 自动推送驱动；
   - 拖放游戏目录检测 `amd_fidelityfx_*.dll` 签名，支持一键复制完整诊断信息；
@@ -40,7 +46,7 @@
 ## 快速开始
 
 ### 方式一：直接下载成品（推荐）
-1. 前往右侧 **Releases** 下载最新压缩包 `NovaFSR_v1.3.2.zip`（已安装 v1.3.0+ 的用户可直接在软件顶部点击「检查更新」原地一键升级）。
+1. 前往右侧 **Releases** 下载最新压缩包 `NovaFSR_v1.4.0.zip`（含 `NovaFSR.exe`、`rules.json` 与 `cyboman_exact.pak`；已安装 v1.3.0+ 的用户可直接在软件顶部点击「检查更新」原地一键升级）。
 2. **务必先完整解压到固定文件夹**（如桌面或 D 盘），切勿在压缩包预览窗口内直接运行。
 3. 右键或直接双击运行 `NovaFSR.exe`（需要管理员权限以读写 `DriverStore`）。
 4. 使用前请关闭 AMD Adrenalin 自动更新，并在软件内点击「禁止更新」拦截 Windows 自动推送驱动。
@@ -69,6 +75,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 │   ├── SelfUpdater.cs    # GitHub Releases 增量检查与客户端原地一键无缝升级
 │   ├── NativeWin32.cs    # Win11 DWM 深色标题栏、WinVerifyTrust 签名核验、SetupAPI 与 SDDL
 │   └── MainWindow.cs     # Steam 暗黑风格 WPF 原生界面与托盘防忘关守护
+├── tools/                # 离线 DXIL 重写、cyboman_exact.pak 生成与回归验证脚本
+├── cyboman_exact.pak     # P5 Cyboman Exact 轻量外置差量补丁包（Deflate ZIP）
 ├── app.manifest          # UAC 管理员提权与 PerMonitorV2 高分屏清单
 ├── app.ico               # 应用矢量图标
 ├── rules.json            # 外置特征规则配置

@@ -85,7 +85,10 @@ namespace NovaFSR
 
         private CheckBox _chkBootSelfHeal;
         private CheckBox _chkDeltaForceFix;
-        private CheckBox _chkFsr4Lite;
+        private RadioButton _rbModelDefault;
+        private RadioButton _rbModelCybomanExact;
+        private RadioButton _rbModelLite;
+        private TextBlock _txtModelHint;
         private Button _btnCleanCache;
         private TextBlock _txtTdrStatus;
         private Button _btnToggleTdr;
@@ -526,26 +529,49 @@ namespace NovaFSR
             _chkDeltaForceFix.Unchecked += (s, e) => { _settings.EnableDeltaForceCrashFix = false; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
             sp.Children.Add(_chkDeltaForceFix);
 
-            _chkFsr4Lite = CreateSteamToggle("使用 FSR 4.1.2 Lite 高性能模型（全系提帧）", _settings.EnableFsr4LiteModel);
-            _chkFsr4Lite.Margin = new Thickness(0, 4, 0, 5);
-            _chkFsr4Lite.ToolTip = "将驱动默认升频模型强制切换为轻量版 FSR 4.1.2 Lite (FSR4L-i8)，RX 6000 / 7000 / 9000 全系可用，大幅降低升频耗时以提升帧数。";
-            _chkFsr4Lite.Checked += (s, e) =>
+            // 3-tier mutually exclusive FSR 4 model selector
+            var modelBox = CreateInnerRow();
+            modelBox.Margin = new Thickness(0, 6, 0, 6);
+            var modelSp = new StackPanel();
+            modelSp.Children.Add(new TextBlock
             {
-                _settings.EnableFsr4LiteModel = true;
-                DriverEngine.SaveSettings(_settings);
-                if (IsCurrentGpuPatched())
-                    Log("已勾选 FSR 4.1.2 Lite 高性能模型：请先点击「恢复原版驱动」，再重新启用补丁以生效。");
-                UpdateHeroUi();
-            };
-            _chkFsr4Lite.Unchecked += (s, e) =>
+                Text = "FSR 4.1.2 升频模型模式（三选一）",
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _textSecondary,
+                Margin = new Thickness(0, 0, 0, 5)
+            });
+
+            Fsr4ModelMode initMode = _settings.GetEffectiveModelMode();
+            _rbModelDefault = CreateSteamRadio("标准 FSR 4.1.2 完整模型", "Fsr4ModelGroup", initMode == Fsr4ModelMode.Default);
+            _rbModelDefault.ToolTip = "保持 AMD 官方驱动内置的完整版 FSR 4.1.2 模型与原始着色器。";
+            _rbModelDefault.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.Default);
+
+            _rbModelCybomanExact = CreateSteamRadio("Cyboman Exact 加速（推荐 · 原版画质 + 降耗）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.CybomanExact);
+            _rbModelCybomanExact.Margin = new Thickness(0, 4, 0, 0);
+            _rbModelCybomanExact.ToolTip = "通过驱动内 DXIL 着色器优化降低完整版 FSR 4.1.2 升频耗时，保持与 AMD 官方逐字节一致画质（仅 RX 6000 / RX 7000 独显；开启水印后显示 FSR4-C8-2 / FSR4-C8）。";
+            _rbModelCybomanExact.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.CybomanExact);
+
+            _rbModelLite = CreateSteamRadio("FSR 4.1.2 Lite 高性能模型（极限提帧）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.Lite);
+            _rbModelLite.Margin = new Thickness(0, 4, 0, 0);
+            _rbModelLite.ToolTip = "强制切换为轻量版 FSR 4.1.2 Lite (FSR4L-i8)，适用于 RX 6000 / RX 7000 与核显；RX 9000（RDNA 4）原生跑 FP8 矩阵模型，切换 INT8 Lite 无帧数提升且画面变糊，不建议开启。";
+            _rbModelLite.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.Lite);
+
+            _txtModelHint = new TextBlock
             {
-                _settings.EnableFsr4LiteModel = false;
-                DriverEngine.SaveSettings(_settings);
-                if (IsCurrentGpuPatched())
-                    Log("已取消 FSR 4.1.2 Lite 开关：请先点击「恢复原版驱动」，再重新启用补丁以切回默认完整模型。");
-                UpdateHeroUi();
+                Text = "",
+                FontSize = 11,
+                Foreground = _textSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(20, 5, 0, 0)
             };
-            sp.Children.Add(_chkFsr4Lite);
+
+            modelSp.Children.Add(_rbModelDefault);
+            modelSp.Children.Add(_rbModelCybomanExact);
+            modelSp.Children.Add(_rbModelLite);
+            modelSp.Children.Add(_txtModelHint);
+            modelBox.Child = modelSp;
+            sp.Children.Add(modelBox);
 
             _chkBootSelfHeal = CreateSteamToggle("黑屏 / 掉驱动重启后自动恢复原版驱动", _settings.EnableBootSelfHeal);
             _chkBootSelfHeal.Margin = new Thickness(0, 4, 0, 10);
@@ -596,7 +622,7 @@ namespace NovaFSR
             // FSR 4 Upscaler Watermark row (MLSR-WATERMARK env var, zero game file modification)
             var wmBox = CreateInnerRow();
             wmBox.Margin = new Thickness(0, 8, 0, 0);
-            wmBox.ToolTip = "通过 AMD 驱动内置环境变量 MLSR-WATERMARK 在游戏画面显示当前超分模型（如 FSR4-i8-2 / FSR4L-i8），不修改游戏文件，重启游戏后生效。";
+            wmBox.ToolTip = "通过 AMD 驱动内置环境变量 MLSR-WATERMARK 在游戏画面显示当前超分模型（如 FSR4 / FSR4-i8-2 / FSR4-C8-2 / FSR4-C8 / FSR4L-i8），不修改游戏文件，重启游戏后生效。";
             var wmGrid = new Grid();
             wmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             wmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1003,6 +1029,45 @@ namespace NovaFSR
 
             btn.Template = tpl;
             return btn;
+        }
+
+        private RadioButton CreateSteamRadio(string label, string groupName, bool isChecked)
+        {
+            return new RadioButton
+            {
+                Content = label,
+                GroupName = groupName,
+                IsChecked = isChecked,
+                Foreground = _textPrimary,
+                FontSize = 12,
+                Cursor = Cursors.Hand,
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+        }
+
+        private Fsr4ModelMode GetSelectedModelModeFromUi()
+        {
+            if (_rbModelCybomanExact != null && _rbModelCybomanExact.IsChecked == true) return Fsr4ModelMode.CybomanExact;
+            if (_rbModelLite != null && _rbModelLite.IsChecked == true) return Fsr4ModelMode.Lite;
+            return Fsr4ModelMode.Default;
+        }
+
+        private void OnModelModeSelected(Fsr4ModelMode mode)
+        {
+            _settings.SetEffectiveModelMode(mode);
+            DriverEngine.SaveSettings(_settings);
+            if (mode == Fsr4ModelMode.Lite && DriverEngine.IsRdna4Rx9000Gpu(_selectedGpu))
+                Log("提醒：检测到 RX 9000 (RDNA 4) 显卡。原生 FP8 模型已是最优解，强制切回 INT8 Lite (FSR4L-i8) 无帧数提升且画面变糊，不建议开启。");
+            if (IsCurrentGpuPatched())
+                Log("已切换模型模式为「" + GetModelModeLabel(mode) + "」：请先点击「恢复原版驱动」，再重新启用补丁以生效。");
+            UpdateHeroUi();
+        }
+
+        private static string GetModelModeLabel(Fsr4ModelMode mode)
+        {
+            if (mode == Fsr4ModelMode.CybomanExact) return "Cyboman Exact 加速";
+            if (mode == Fsr4ModelMode.Lite) return "FSR 4.1.2 Lite 高性能模型";
+            return "标准 FSR 4.1.2 完整模型";
         }
 
         private CheckBox CreateSteamToggle(string label, bool isChecked)
@@ -1915,15 +1980,30 @@ namespace NovaFSR
                 _recoveryBanner.Visibility = Visibility.Collapsed;
             }
 
+            bool liteAvail = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
+            bool liteActive = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched;
+            bool cyboAvail = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.Available;
+            bool cyboActive = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.AlreadyPatched;
+            Fsr4ModelMode selectedMode = GetSelectedModelModeFromUi();
+
             if (isPatched)
             {
                 bool cfActive = g.Scan != null && g.Scan.CrashFix != null && g.Scan.CrashFix.AlreadyPatched;
-                bool liteAvail = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
-                bool liteActive = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched;
+                Fsr4ModelMode activeMode = cyboActive ? Fsr4ModelMode.CybomanExact : (liteActive ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
 
                 string pillLabel;
                 string heroHeadline;
-                if (liteActive && cfActive)
+                if (cyboActive && cfActive)
+                {
+                    pillLabel = "Exact+防闪退生效";
+                    heroHeadline = "Cyboman Exact 加速与三角洲防闪退已启用";
+                }
+                else if (cyboActive)
+                {
+                    pillLabel = "Exact 加速生效";
+                    heroHeadline = "Cyboman Exact 原版画质加速已启用";
+                }
+                else if (liteActive && cfActive)
                 {
                     pillLabel = "Lite+防闪退生效";
                     heroHeadline = "FSR 4.1.2 Lite 与三角洲防闪退已启用";
@@ -1950,13 +2030,10 @@ namespace NovaFSR
                 _btnRestorePatch.Content = "恢复原版驱动";
                 _btnRestorePatch.IsEnabled = !_isBusy;
 
-                bool wantLite = _chkFsr4Lite != null && _chkFsr4Lite.IsChecked == true;
-                if ((hasPending || _hasRecoverableBackup) && liteAvail && wantLite != liteActive)
+                if ((hasPending || _hasRecoverableBackup) && selectedMode != activeMode)
                 {
                     _recoveryBanner.Visibility = Visibility.Visible;
-                    _recoveryBannerText.Text = wantLite
-                        ? "已勾选 FSR 4.1.2 Lite 高性能模型，请先点击右侧恢复原版驱动，再重新启用即可切换生效。"
-                        : "已取消勾选 FSR 4.1.2 Lite，请先点击右侧恢复原版驱动，再重新启用即可切回默认完整模型。";
+                    _recoveryBannerText.Text = string.Format("已选择「{0}」，请先点击右侧恢复原版驱动，再重新启用即可切换生效。", GetModelModeLabel(selectedMode));
                 }
                 else if (!cfActive && hasPending)
                 {
@@ -1968,10 +2045,12 @@ namespace NovaFSR
             {
                 SetHeroStatus("官方原版", _greenBg, _greenFg, sigValid ? "官方原版驱动（签名完整）" : "原版驱动已就绪");
                 _btnApplyPatch.Visibility = Visibility.Visible;
-                _btnApplyPatch.Content = (_chkFsr4Lite != null && _chkFsr4Lite.IsChecked == true &&
-                    g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available)
-                    ? "启用 FSR 4 Lite"
-                    : "启用 FSR 4 补丁";
+                if (selectedMode == Fsr4ModelMode.CybomanExact && cyboAvail)
+                    _btnApplyPatch.Content = "启用 Exact 加速";
+                else if (selectedMode == Fsr4ModelMode.Lite && liteAvail)
+                    _btnApplyPatch.Content = "启用 FSR 4 Lite";
+                else
+                    _btnApplyPatch.Content = "启用 FSR 4 补丁";
                 _btnApplyPatch.IsEnabled = !_isBusy;
                 _btnRestorePatch.Visibility = Visibility.Collapsed;
             }
@@ -1994,12 +2073,66 @@ namespace NovaFSR
                 }
             }
 
-            if (_chkFsr4Lite != null)
+            bool isRx9000 = DriverEngine.IsRdna4Rx9000Gpu(g);
+            if (_rbModelLite != null)
             {
-                bool liteSupported = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
-                _chkFsr4Lite.Content = (g.Scan != null && (isPatched || isPatchable) && !liteSupported)
-                    ? "使用 FSR 4.1.2 Lite 高性能模型（当前驱动未包含）"
-                    : "使用 FSR 4.1.2 Lite 高性能模型（全系提帧）";
+                if (g.Scan != null && (isPatched || isPatchable) && !liteAvail)
+                    _rbModelLite.Content = "FSR 4.1.2 Lite 高性能模型（当前驱动未包含）";
+                else if (isRx9000)
+                    _rbModelLite.Content = "FSR 4.1.2 Lite 高性能模型（RX 9000 不推荐 · 降回 INT8 无提帧且变糊）";
+                else
+                    _rbModelLite.Content = "FSR 4.1.2 Lite 高性能模型（极限提帧）";
+            }
+            if (_rbModelCybomanExact != null)
+            {
+                bool cyboSelectable = cyboAvail || cyboActive;
+                _rbModelCybomanExact.IsEnabled = cyboSelectable;
+                if (!cyboSelectable && _rbModelCybomanExact.IsChecked == true && _rbModelDefault != null)
+                {
+                    _rbModelDefault.IsChecked = true;
+                    selectedMode = Fsr4ModelMode.Default;
+                }
+                _rbModelCybomanExact.Content = cyboSelectable
+                    ? "Cyboman Exact 加速（推荐 · 原版画质 + 降耗）"
+                    : "Cyboman Exact 加速（当前显卡或驱动不适用）";
+            }
+            if (_txtModelHint != null)
+            {
+                var cybo = g.Scan != null ? g.Scan.CybomanExact : null;
+                _txtModelHint.Foreground = _textSecondary;
+                if (isRx9000)
+                {
+                    if (selectedMode == Fsr4ModelMode.Lite)
+                    {
+                        _txtModelHint.Foreground = _amberFg;
+                        _txtModelHint.Text = "注意：RX 9000 原生运行 FP8 硬件矩阵模型，强制切换 INT8 Lite (FSR4L-i8) 会丢失 FP8 加速（无帧数提升且画面变糊），强烈建议使用「标准 FSR 4.1.2 完整模型」。";
+                    }
+                    else
+                    {
+                        _txtModelHint.Text = "检测到 RX 9000 (RDNA 4)：原生 FP8 硬件矩阵模型已是最优解（水印 FSR4），无需开启 Exact 或 Lite。";
+                    }
+                }
+                else if (selectedMode == Fsr4ModelMode.CybomanExact && cybo != null)
+                {
+                    string wmTag = string.Equals(cybo.TargetArch, "rx7000", StringComparison.OrdinalIgnoreCase) ? "FSR4-C8" : "FSR4-C8-2";
+                    _txtModelHint.Text = string.Format("本机架构：{0} · {1}。开启水印后显示 {2}；首次启用建议清理一次 AMD 着色器缓存。",
+                        string.IsNullOrEmpty(cybo.TargetArchLabel) ? cybo.TargetArch : cybo.TargetArchLabel,
+                        cybo.StatusSummary, wmTag);
+                }
+                else if (cybo != null && !cybo.Available && !cybo.AlreadyPatched)
+                {
+                    _txtModelHint.Text = "Exact 提示：" + cybo.StatusSummary;
+                }
+                else if (selectedMode == Fsr4ModelMode.Lite)
+                {
+                    _txtModelHint.Text = "Lite 模式（FSR4L-i8）帧率最高，首次切换建议清理一次 AMD 着色器缓存。";
+                }
+                else
+                {
+                    _txtModelHint.Text = cybo != null && cybo.Available
+                        ? string.Format("检测到本机支持 Cyboman Exact（{0} · {1} 个着色器），可获得原版画质下的降耗提速。", cybo.TargetArch.ToUpperInvariant(), cybo.TotalShaders)
+                        : "保持 AMD 官方默认 FSR 4.1.2 完整模型。";
+                }
             }
 
             string signerText = g.Signature != null && !string.IsNullOrEmpty(g.Signature.SignerCommonName)
@@ -2007,9 +2140,13 @@ namespace NovaFSR
                 : (g.Signature != null ? g.Signature.StatusText : "未知");
 
             string modelTag = "";
-            if (isPatched && g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched)
+            if (isPatched && cyboActive)
+                modelTag = "  ·  模型：Cyboman Exact (" + g.Scan.CybomanExact.TargetArch.ToUpperInvariant() + ")";
+            else if (isPatched && liteActive)
                 modelTag = "  ·  模型：4.1.2 Lite (FSR4L-i8)";
-            else if (isPatchable && g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available)
+            else if (isPatchable && cyboAvail)
+                modelTag = "  ·  支持 Exact / Lite";
+            else if (isPatchable && liteAvail)
                 modelTag = "  ·  支持 4.1.2 Lite";
 
             _gpuMetaLine.Text = string.Format("显卡：{0}  ·  驱动 {1}", g.DisplayName, g.ShownDriverVersion);
@@ -2044,15 +2181,16 @@ namespace NovaFSR
             {
                 bool enableBoot = _chkBootSelfHeal.IsChecked == true;
                 bool enableCrashFix = _chkDeltaForceFix.IsChecked == true;
-                bool enableLite = _chkFsr4Lite != null && _chkFsr4Lite.IsChecked == true;
+                Fsr4ModelMode modelMode = GetSelectedModelModeFromUi();
                 var gpu = _selectedGpu;
 
                 var descParts = new List<string>();
                 if (enableCrashFix) descParts.Add("三角洲防闪退修复");
-                if (enableLite) descParts.Add("FSR 4.1.2 Lite 高性能模型");
+                if (modelMode == Fsr4ModelMode.CybomanExact) descParts.Add("Cyboman Exact 加速");
+                else if (modelMode == Fsr4ModelMode.Lite) descParts.Add("FSR 4.1.2 Lite 高性能模型");
                 string descExtra = descParts.Count > 0 ? (" 与" + string.Join("、", descParts.ToArray())) : "";
                 Log("正在备份原版驱动、写入 FSR 4" + descExtra + " 并重算 PE 校验和...");
-                var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix, enableLite));
+                var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix, modelMode == Fsr4ModelMode.Lite, modelMode));
                 if (!res.Success)
                 {
                     ShowOperationError("启用失败", res);
@@ -2060,9 +2198,13 @@ namespace NovaFSR
                 else
                 {
                     Log(res.Message);
-                    string cacheHint = enableLite
-                        ? "\n\n提示：首次切换至 FSR 4.1.2 Lite 模型，建议先点击「立即清理」清除 AMD 旧着色器缓存后再进游戏；游玩结束后记得回来点击「恢复原版驱动」。"
-                        : "\n\n建议进游戏后自行重新预热一次着色器；游玩结束后记得回来点击「恢复原版驱动」。";
+                    string cacheHint;
+                    if (modelMode == Fsr4ModelMode.CybomanExact)
+                        cacheHint = "\n\n提示：首次启用 Cyboman Exact 加速，强烈建议先点击「立即清理」清除一次 AMD 旧着色器缓存后再进游戏；游玩结束后记得回来点击「恢复原版驱动」。";
+                    else if (modelMode == Fsr4ModelMode.Lite)
+                        cacheHint = "\n\n提示：首次切换至 FSR 4.1.2 Lite 模型，建议先点击「立即清理」清除 AMD 旧着色器缓存后再进游戏；游玩结束后记得回来点击「恢复原版驱动」。";
+                    else
+                        cacheHint = "\n\n建议进游戏后自行重新预热一次着色器；游玩结束后记得回来点击「恢复原版驱动」。";
                     MessageBox.Show(this,
                         res.Message + cacheHint,
                         "NovaFSR · 启用成功", MessageBoxButton.OK, MessageBoxImage.Information);

@@ -154,8 +154,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "编译失败，退出码: $LASTEXITCODE"
 }
 
-# rules.json is already in project root
-
+# Verify companion assets (rules.json & optional cyboman_exact.pak)
+$PakPath = Join-Path $OutDir "cyboman_exact.pak"
 Write-Host "[2/2] Build succeeded!" -ForegroundColor Green
-Get-Item -LiteralPath $OutExe | Select-Object FullName, Length, LastWriteTime | Format-Table -AutoSize
+$items = @((Get-Item -LiteralPath $OutExe))
+if (Test-Path -LiteralPath $RulesOut) { $items += (Get-Item -LiteralPath $RulesOut) }
+if (Test-Path -LiteralPath $PakPath)  { $items += (Get-Item -LiteralPath $PakPath) }
+else { Write-Warning "cyboman_exact.pak 未找到（P5 Cyboman Exact 加速包需随 NovaFSR.exe 一同分发，可运行 tools\build_cyboman_exact_pak.py 生成）。" }
+$items | Select-Object FullName, Length, LastWriteTime | Format-Table -AutoSize
 

@@ -105,6 +105,62 @@ namespace NovaFSR
             try { if (File.Exists(SpoofStateBackupFile)) File.Delete(SpoofStateBackupFile); } catch { }
         }
 
+        /// <summary>
+        /// Checks read-only whether a saved GpuSpoofRecord still corresponds to an active spoofed device in the registry.
+        /// Returns false for stale/orphaned records left after DDU, driver reinstall, GPU swap, slot change, or external restore.
+        /// </summary>
+        public static bool IsSpoofRecordStillActiveInRegistry(GpuSpoofRecord rec, out string inactiveReason)
+        {
+            inactiveReason = "";
+            if (rec == null || string.IsNullOrWhiteSpace(rec.PnpDeviceId))
+            {
+                inactiveReason = "记录内容为空";
+                return false;
+            }
+
+            string oldDriverSubKey, oldDeviceDesc, oldFriendlyName;
+            if (!ReadEnumFields(rec.PnpDeviceId, out oldDriverSubKey, out oldDeviceDesc, out oldFriendlyName) ||
+                string.IsNullOrWhiteSpace(oldDriverSubKey))
+            {
+                inactiveReason = "原设备注册表项已不存在（可能已重装驱动/DDU/更换显卡或插槽）";
+                return false;
+            }
+
+            string oldDriverDesc, oldInfPath, oldMatchingDevId, oldAdapterStrText;
+            RegistryValueKind oldAdapterKind;
+            byte[] oldAdapterRawBytes;
+            bool readOk = ReadClassFields(oldDriverSubKey, out oldDriverDesc, out oldInfPath, out oldMatchingDevId,
+                out oldAdapterStrText, out oldAdapterKind, out oldAdapterRawBytes);
+            if (!readOk && !string.IsNullOrWhiteSpace(rec.ClassSubKey) &&
+                !string.Equals(rec.ClassSubKey, oldDriverSubKey, StringComparison.OrdinalIgnoreCase))
+            {
+                readOk = ReadClassFields(rec.ClassSubKey, out oldDriverDesc, out oldInfPath, out oldMatchingDevId,
+                    out oldAdapterStrText, out oldAdapterKind, out oldAdapterRawBytes);
+            }
+            if (!readOk)
+            {
+                inactiveReason = "原显卡 Class 驱动项已不存在";
+                return false;
+            }
+
+            string target = !string.IsNullOrWhiteSpace(rec.SpoofedName) ? rec.SpoofedName : DefaultSpoofTargetName;
+            string oldDeviceDescNorm = ExtractDisplayPart(oldDeviceDesc);
+            string oldFriendlyNorm = ExtractDisplayPart(oldFriendlyName);
+            bool stillSpoofed =
+                NameEquals(oldDriverDesc, target) ||
+                NameEquals(oldDeviceDescNorm, target) ||
+                NameEquals(oldFriendlyNorm, target) ||
+                NameEquals(oldAdapterStrText, target);
+
+            if (!stillSpoofed)
+            {
+                inactiveReason = "原显卡已不处于伪装状态（已通过外部工具或重装驱动还原）";
+                return false;
+            }
+
+            return true;
+        }
+
         // ==================== Inspection & External-Modification Detection ====================
         public static GpuSpoofStatus InspectGpu(AmdGpuInfo gpu)
         {
@@ -176,6 +232,37 @@ namespace NovaFSR
             var rec = LoadSpoofRecord();
             bool hasOwnRecord = rec != null &&
                 string.Equals(rec.PnpDeviceId, gpu.PnpDeviceId, StringComparison.OrdinalIgnoreCase);
+
+            // Handle leftover record belonging to a different PnP instance ID (e.g. DDU / GPU swap / slot change / external restore)
+            if (rec != null && !hasOwnRecord)
+            {
+                string inactiveReason;
+                if (!IsSpoofRecordStillActiveInRegistry(rec, out inactiveReason))
+                {
+                    ClearSpoofRecord();
+                    DriverEngine.AppendLog("guard.log", string.Format("Auto-cleared stale GPU spoof record ({0}): {1}", rec.PnpDeviceId, inactiveReason));
+                    rec = null;
+                }
+                else
+                {
+                    string oldOrigName = !string.IsNullOrWhiteSpace(rec.OriginalInfName)
+                        ? rec.OriginalInfName
+                        : (!string.IsNullOrWhiteSpace(rec.OriginalDriverDesc) ? rec.OriginalDriverDesc : rec.PnpDeviceId);
+                    string spoofLabel = !string.IsNullOrWhiteSpace(rec.SpoofedName) ? rec.SpoofedName : DefaultSpoofTargetName;
+                    return new GpuSpoofStatus
+                    {
+                        State = GpuSpoofState.SpoofedByNovaFsr,
+                        PnpDeviceId = gpu.PnpDeviceId,
+                        ClassSubKey = driverSubKey,
+                        OriginalHardwareName = oldOrigName,
+                        CurrentDisplayName = spoofLabel,
+                        CanSpoof = false,
+                        CanRestore = true,
+                        Record = rec,
+                        Summary = string.Format("本机另一张显卡（{0}）存在未还原的 {1} 记录，请先点击「还原型号」还原原卡", oldOrigName, spoofLabel)
+                    };
+                }
+            }
 
             string groundTruth = !string.IsNullOrWhiteSpace(infOriginalName)
                 ? infOriginalName
@@ -308,11 +395,23 @@ namespace NovaFSR
             if (status.State == GpuSpoofState.ModifiedExternally)
                 return OperationResult.Fail("检测到您已修改过显卡型号（当前：" + status.CurrentDisplayName + "，硬件原型号：" + status.OriginalHardwareName + "）。\n为防止冲突，请先自行使用原工具还原后再使用本功能。");
 
-            // Never overwrite an existing un-restored backup record
+            // Never overwrite an active un-restored backup record, but auto-clean stale orphaned records
             var existingRec = LoadSpoofRecord();
             if (existingRec != null && !string.Equals(existingRec.PnpDeviceId, gpu.PnpDeviceId, StringComparison.OrdinalIgnoreCase))
             {
-                return OperationResult.Fail("本地已存在另一张显卡的未还原型号记录，请先还原原显卡型号。");
+                string inactiveReason;
+                if (!IsSpoofRecordStillActiveInRegistry(existingRec, out inactiveReason))
+                {
+                    ClearSpoofRecord();
+                    DriverEngine.AppendLog("guard.log", string.Format("Auto-cleared stale GPU spoof record before ApplySpoof ({0}): {1}", existingRec.PnpDeviceId, inactiveReason));
+                }
+                else
+                {
+                    string oldCardName = !string.IsNullOrWhiteSpace(existingRec.OriginalInfName)
+                        ? existingRec.OriginalInfName
+                        : existingRec.PnpDeviceId;
+                    return OperationResult.Fail(string.Format("本地仍存在另一张显卡（{0}）的未还原型号记录，请先点击「还原型号」还原原显卡型号。", oldCardName));
+                }
             }
 
             string driverSubKey, enumDeviceDesc, enumFriendlyName;
@@ -413,11 +512,36 @@ namespace NovaFSR
 
             try
             {
-                using (var clsKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\" + rec.ClassSubKey, writable: true))
-                {
-                    if (clsKey == null)
-                        throw new InvalidOperationException("未找到注册表驱动项：" + rec.ClassSubKey);
+                string targetClassSubKey = rec.ClassSubKey;
+                RegistryKey clsKey = !string.IsNullOrWhiteSpace(targetClassSubKey)
+                    ? Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\" + targetClassSubKey, writable: true)
+                    : null;
 
+                if (clsKey == null)
+                {
+                    string freshSubKey, dummyDesc, dummyFn;
+                    if (ReadEnumFields(rec.PnpDeviceId, out freshSubKey, out dummyDesc, out dummyFn) &&
+                        !string.IsNullOrWhiteSpace(freshSubKey))
+                    {
+                        targetClassSubKey = freshSubKey;
+                        clsKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\" + targetClassSubKey, writable: true);
+                    }
+                }
+
+                if (clsKey == null)
+                {
+                    string inactiveReason;
+                    if (!IsSpoofRecordStillActiveInRegistry(rec, out inactiveReason))
+                    {
+                        ClearSpoofRecord();
+                        DriverEngine.AppendLog(logName, "RestoreSpoof cleared stale orphaned record (" + rec.PnpDeviceId + "): " + inactiveReason);
+                        return OperationResult.Ok("原显卡设备已不存在或已自行恢复，已自动清理失效的残留记录。");
+                    }
+                    throw new InvalidOperationException("未找到注册表驱动项：" + rec.ClassSubKey);
+                }
+
+                using (clsKey)
+                {
                     if (!string.IsNullOrEmpty(rec.OriginalDriverDesc))
                         clsKey.SetValue("DriverDesc", rec.OriginalDriverDesc, RegistryValueKind.String);
 

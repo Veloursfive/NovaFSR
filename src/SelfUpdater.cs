@@ -146,6 +146,7 @@ namespace NovaFSR
 
                 string newExePath = "";
                 string newRulesPath = "";
+                string newPakPath = "";
 
                 if (assetFileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                 {
@@ -161,6 +162,10 @@ namespace NovaFSR
                     var rules = Directory.GetFiles(extractDir, "rules.json", SearchOption.AllDirectories);
                     if (rules.Length > 0)
                         newRulesPath = rules[0];
+
+                    var paks = Directory.GetFiles(extractDir, "cyboman_exact.pak", SearchOption.AllDirectories);
+                    if (paks.Length > 0)
+                        newPakPath = paks[0];
                 }
                 else if (assetFileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 {
@@ -175,10 +180,11 @@ namespace NovaFSR
                 string targetExe = DriverEngine.ExePath;
                 string targetDir = Path.GetDirectoryName(targetExe);
                 string targetRules = Path.Combine(targetDir, "rules.json");
+                string targetPak = Path.Combine(targetDir, "cyboman_exact.pak");
                 int pid = Process.GetCurrentProcess().Id;
 
                 string ps1Path = Path.Combine(stageDir, "apply_update.ps1");
-                string ps1 = BuildUpgradeScript(pid, targetExe, newExePath, targetRules, newRulesPath, stageDir);
+                string ps1 = BuildUpgradeScript(pid, targetExe, newExePath, targetRules, newRulesPath, targetPak, newPakPath, stageDir);
                 File.WriteAllText(ps1Path, ps1, new UTF8Encoding(true));
 
                 DriverEngine.AppendLog("guard.log", string.Format("Launching in-place upgrade to v{0} (PID={1}, Target={2})",
@@ -259,7 +265,7 @@ namespace NovaFSR
             }
         }
 
-        private static string BuildUpgradeScript(int oldPid, string targetExe, string newExe, string targetRules, string newRules, string stageDir)
+        private static string BuildUpgradeScript(int oldPid, string targetExe, string newExe, string targetRules, string newRules, string targetPak, string newPak, string stageDir)
         {
             Func<string, string> esc = s => (s ?? "").Replace("'", "''");
             var sb = new StringBuilder();
@@ -270,6 +276,8 @@ namespace NovaFSR
             sb.AppendLine("$newExe = '" + esc(newExe) + "'");
             sb.AppendLine("$targetRules = '" + esc(targetRules) + "'");
             sb.AppendLine("$newRules = '" + esc(newRules) + "'");
+            sb.AppendLine("$targetPak = '" + esc(targetPak) + "'");
+            sb.AppendLine("$newPak = '" + esc(newPak) + "'");
             sb.AppendLine("$stageDir = '" + esc(stageDir) + "'");
             sb.AppendLine("$targetDir = Split-Path -Parent $targetExe");
             sb.AppendLine("for ($i = 0; $i -lt 50; $i++) {");
@@ -289,6 +297,7 @@ namespace NovaFSR
             sb.AppendLine("  if (-not $moved) { throw 'Old executable remained locked' }");
             sb.AppendLine("  Copy-Item -LiteralPath $newExe -Destination $targetExe -Force");
             sb.AppendLine("  if ($newRules -and (Test-Path -LiteralPath $newRules)) { Copy-Item -LiteralPath $newRules -Destination $targetRules -Force }");
+            sb.AppendLine("  if ($newPak -and (Test-Path -LiteralPath $newPak)) { Copy-Item -LiteralPath $newPak -Destination $targetPak -Force }");
             sb.AppendLine("  Start-Process -FilePath $targetExe -WorkingDirectory $targetDir");
             sb.AppendLine("} catch {");
             sb.AppendLine("  if ((Test-Path -LiteralPath $backupExe) -and -not (Test-Path -LiteralPath $targetExe)) {");

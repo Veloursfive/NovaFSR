@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Management;
 using System.Security.Cryptography;
 using System.Text;
@@ -19,6 +20,13 @@ namespace NovaFSR
         UnsupportedPattern,
         FileNotFound,
         Error
+    }
+
+    public enum Fsr4ModelMode
+    {
+        Default = 0,
+        CybomanExact = 1,
+        Lite = 2
     }
 
     public class PatternRule
@@ -67,6 +75,22 @@ namespace NovaFSR
         public string StatusSummary { get; set; }
     }
 
+    public class CybomanExactSite
+    {
+        public bool PakPresent { get; set; }
+        public string PakPath { get; set; }
+        public string TargetArch { get; set; }
+        public string TargetArchLabel { get; set; }
+        public bool Available { get; set; }
+        public bool AlreadyPatched { get; set; }
+        public bool PartialOrMismatch { get; set; }
+        public int TotalShaders { get; set; }
+        public int MatchedOriginalShaders { get; set; }
+        public int MatchedPatchedShaders { get; set; }
+        public int DataRefCount { get; set; }
+        public string StatusSummary { get; set; }
+    }
+
     public class PatchScanResult
     {
         public PatchScanState State { get; set; }
@@ -78,6 +102,7 @@ namespace NovaFSR
         public string Message { get; set; }
         public DeltaForceCrashFixSite CrashFix { get; set; }
         public Fsr4LiteModelSite LiteModel { get; set; }
+        public CybomanExactSite CybomanExact { get; set; }
     }
 
     public class AmdGpuInfo
@@ -142,7 +167,27 @@ namespace NovaFSR
         public bool AutoCleanShaderCache { get; set; }
         public bool EnableDeltaForceCrashFix { get; set; }
         public bool EnableFsr4LiteModel { get; set; }
+        public string Fsr4ModelMode { get; set; }
         public string SelectedPnpDeviceId { get; set; }
+
+        public Fsr4ModelMode GetEffectiveModelMode()
+        {
+            if (!string.IsNullOrWhiteSpace(Fsr4ModelMode))
+            {
+                if (string.Equals(Fsr4ModelMode, "CybomanExact", StringComparison.OrdinalIgnoreCase))
+                    return NovaFSR.Fsr4ModelMode.CybomanExact;
+                if (string.Equals(Fsr4ModelMode, "Lite", StringComparison.OrdinalIgnoreCase))
+                    return NovaFSR.Fsr4ModelMode.Lite;
+                return NovaFSR.Fsr4ModelMode.Default;
+            }
+            return EnableFsr4LiteModel ? NovaFSR.Fsr4ModelMode.Lite : NovaFSR.Fsr4ModelMode.Default;
+        }
+
+        public void SetEffectiveModelMode(Fsr4ModelMode mode)
+        {
+            Fsr4ModelMode = mode.ToString();
+            EnableFsr4LiteModel = (mode == NovaFSR.Fsr4ModelMode.Lite);
+        }
 
         public static UserSettings CreateDefault()
         {
@@ -153,6 +198,7 @@ namespace NovaFSR
                 AutoCleanShaderCache = false,
                 EnableDeltaForceCrashFix = true,
                 EnableFsr4LiteModel = false,
+                Fsr4ModelMode = "Default",
                 SelectedPnpDeviceId = ""
             };
         }
@@ -204,7 +250,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.3.2";
+        public const string AppVersion = "1.4.0";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -214,7 +260,26 @@ namespace NovaFSR
 
         public static string BaseDir
         {
-            get { return AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'); }
+            get
+            {
+                try
+                {
+                    string loc = typeof(DriverEngine).Assembly.Location;
+                    if (!string.IsNullOrWhiteSpace(loc))
+                    {
+                        string dir = Path.GetDirectoryName(loc);
+                        if (!string.IsNullOrWhiteSpace(dir))
+                            return dir.TrimEnd('\\');
+                    }
+                }
+                catch { }
+                return AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            }
+        }
+
+        public static string CybomanExactPakPath
+        {
+            get { return Path.Combine(BaseDir, "cyboman_exact.pak"); }
         }
 
         public static string ExePath
@@ -447,6 +512,8 @@ namespace NovaFSR
                     {
                         if (raw.IndexOf("EnableDeltaForceCrashFix", StringComparison.OrdinalIgnoreCase) < 0)
                             s.EnableDeltaForceCrashFix = true;
+                        if (string.IsNullOrWhiteSpace(s.Fsr4ModelMode))
+                            s.SetEffectiveModelMode(s.EnableFsr4LiteModel ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
                         return s;
                     }
                 }
@@ -536,7 +603,9 @@ namespace NovaFSR
                             gpu.FileVersion = FileVersionInfo.GetVersionInfo(dllPath).FileVersion ?? "未知";
                             gpu.Sha256 = ComputeSha256(dllPath);
                             gpu.Signature = NativeWin32.VerifyFileSignature(dllPath);
-                            gpu.Scan = ScanAmdxcffx(dllPath);
+                            string archLabel, skipReason;
+                            string targetArch = DetectCybomanTargetArch(gpu, out archLabel, out skipReason);
+                            gpu.Scan = ScanAmdxcffx(dllPath, targetArch, skipReason);
                         }
                         else
                         {
@@ -1394,7 +1463,702 @@ namespace NovaFSR
             return true;
         }
 
-        public static PatchScanResult ScanAmdxcffx(string filePath)
+        // ==================== P5: Cyboman FSR 4.1.2 Exact (DXIL Shader Acceleration) ====================
+        private class CybomanManifest
+        {
+            public int format_version { get; set; }
+            public string pack_id { get; set; }
+            public string target_driver_file_version { get; set; }
+            public string created_from_sha256 { get; set; }
+            public Dictionary<string, CybomanTargetManifest> targets { get; set; }
+        }
+
+        private class CybomanTargetManifest
+        {
+            public string arch_name { get; set; }
+            public string shader_model { get; set; }
+            public int shader_count { get; set; }
+            public int data_ref_count { get; set; }
+            public List<CybomanShaderEntry> entries { get; set; }
+        }
+
+        private class CybomanShaderEntry
+        {
+            public string orig_hash { get; set; }
+            public string pass_name { get; set; }
+            public int orig_size { get; set; }
+            public int new_size { get; set; }
+            public string new_hash { get; set; }
+            public string new_sha256 { get; set; }
+            public string entry_path { get; set; }
+        }
+
+        private struct PeFullSection
+        {
+            public string Name;
+            public uint VirtualSize;
+            public uint VirtualAddress;
+            public uint RawSize;
+            public uint RawOffset;
+        }
+
+        private struct DxbcDataRef
+        {
+            public int DataOffset;
+            public int BlobOffset;
+            public int Size;
+        }
+
+        private static readonly HashSet<string> Rx6000DevIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "DEV_73BF", "DEV_73AF", "DEV_73DF", "DEV_73EF", "DEV_73FF",
+            "DEV_7422", "DEV_743F", "DEV_73E3", "DEV_73AB", "DEV_73AE", "DEV_73B4"
+        };
+
+        private static readonly HashSet<string> Rx7000DevIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "DEV_744C", "DEV_7448", "DEV_744A", "DEV_747E", "DEV_7470",
+            "DEV_7480", "DEV_7483", "DEV_7489"
+        };
+
+        public static bool IsRdna4Rx9000Gpu(AmdGpuInfo gpu)
+        {
+            if (gpu == null) return false;
+            string dev = (gpu.HardwareDevId ?? "").Trim().ToUpperInvariant();
+            if (dev.StartsWith("DEV_75", StringComparison.OrdinalIgnoreCase)) return true;
+            string name = (gpu.DisplayName ?? "").Trim();
+            return Regex.IsMatch(name, @"RX\s*9\d{3}", RegexOptions.IgnoreCase);
+        }
+
+        private static bool IsAsciiIdentByte(byte b)
+        {
+            return (b >= (byte)'0' && b <= (byte)'9') ||
+                   (b >= (byte)'A' && b <= (byte)'Z') ||
+                   (b >= (byte)'a' && b <= (byte)'z') ||
+                   b == (byte)'-' || b == (byte)'_';
+        }
+
+        private static bool TryPatchCybomanWatermarkInPlace(byte[] peBytes, List<PeFullSection> sections, string targetArch, out string appliedWatermark)
+        {
+            appliedWatermark = "";
+            string origText = null;
+            string replText = null;
+            if (string.Equals(targetArch, "rx6000", StringComparison.OrdinalIgnoreCase))
+            {
+                origText = "FSR4-i8-2\0";
+                replText = "FSR4-C8-2\0";
+            }
+            else if (string.Equals(targetArch, "rx7000", StringComparison.OrdinalIgnoreCase))
+            {
+                origText = "FSR4-i8\0";
+                replText = "FSR4-C8\0";
+            }
+            if (origText == null || origText.Length != replText.Length) return false;
+
+            byte[] origPat = Encoding.ASCII.GetBytes(origText);
+            byte[] replBytes = Encoding.ASCII.GetBytes(replText);
+            var hits = new List<int>();
+            for (int si = 0; si < sections.Count; si++)
+            {
+                var s = sections[si];
+                if (s.Name != ".rdata" || s.RawSize < origPat.Length) continue;
+                int start = (int)s.RawOffset;
+                int end = Math.Min(peBytes.Length, start + (int)s.RawSize) - origPat.Length;
+                for (int i = start; i <= end; i++)
+                {
+                    if (peBytes[i] != origPat[0]) continue;
+                    if (i > start && IsAsciiIdentByte(peBytes[i - 1])) continue;
+                    bool ok = true;
+                    for (int k = 1; k < origPat.Length; k++)
+                    {
+                        if (peBytes[i + k] != origPat[k]) { ok = false; break; }
+                    }
+                    if (ok) hits.Add(i);
+                }
+            }
+            if (hits.Count != 1) return false;
+            Buffer.BlockCopy(replBytes, 0, peBytes, hits[0], replBytes.Length);
+            appliedWatermark = replText.TrimEnd('\0');
+            return true;
+        }
+
+        public static string DetectCybomanTargetArch(AmdGpuInfo gpu, out string archLabel, out string skipReason)
+        {
+            archLabel = "";
+            skipReason = "";
+            if (gpu == null)
+            {
+                skipReason = "未检测到 AMD 显卡";
+                return "";
+            }
+
+            string dev = (gpu.HardwareDevId ?? "").Trim().ToUpperInvariant();
+            string name = (gpu.DisplayName ?? "").Trim();
+
+            // Hardware PCI DEV_ID first (immune to registry GPU name spoofing)
+            if (dev.StartsWith("DEV_75", StringComparison.OrdinalIgnoreCase))
+            {
+                archLabel = "RX 9000 (RDNA 4 / FP8)";
+                skipReason = "RX 9000 (RDNA 4) 原生运行 FP8 模型，无需且不适用 INT8 加速补丁";
+                return "";
+            }
+            if (Rx7000DevIds.Contains(dev))
+            {
+                archLabel = "RX 7000 (RDNA 3 / SM 6.6)";
+                return "rx7000";
+            }
+            if (Rx6000DevIds.Contains(dev))
+            {
+                archLabel = "RX 6000 (RDNA 2 / SM 6.4)";
+                return "rx6000";
+            }
+
+            if (gpu.IsLikelyIntegrated)
+            {
+                archLabel = "AMD 核显";
+                skipReason = "当前为核显，暂不支持 Cyboman Exact 独显加速包（已安全跳过）";
+                return "";
+            }
+
+            // Fallback by display name when DEV_ID is unfamiliar
+            if (Regex.IsMatch(name, @"RX\s*9\d{3}", RegexOptions.IgnoreCase))
+            {
+                archLabel = "RX 9000 (RDNA 4 / FP8)";
+                skipReason = "RX 9000 (RDNA 4) 原生运行 FP8 模型，无需且不适用 INT8 加速补丁";
+                return "";
+            }
+            if (Regex.IsMatch(name, @"RX\s*7\d{3}", RegexOptions.IgnoreCase))
+            {
+                archLabel = "RX 7000 (RDNA 3 / SM 6.6)";
+                return "rx7000";
+            }
+            if (Regex.IsMatch(name, @"RX\s*6\d{3}", RegexOptions.IgnoreCase))
+            {
+                archLabel = "RX 6000 (RDNA 2 / SM 6.4)";
+                return "rx6000";
+            }
+
+            archLabel = "未识别独显";
+            skipReason = "当前显卡架构暂不支持 Cyboman Exact 加速包（仅支持 RX 6000 / RX 7000 独显）";
+            return "";
+        }
+
+        private static bool TryParsePe64(byte[] d, out int pe, out ushort nsec, out int opt, out ulong imageBase,
+            out uint sectAlign, out uint fileAlign, out uint sizeOfHeaders, out int dirs, out int secTable,
+            out List<PeFullSection> sections)
+        {
+            pe = 0; nsec = 0; opt = 0; imageBase = 0; sectAlign = 0; fileAlign = 0; sizeOfHeaders = 0; dirs = 0; secTable = 0;
+            sections = new List<PeFullSection>();
+            if (d == null || d.Length < 0x200 || d[0] != (byte)'M' || d[1] != (byte)'Z') return false;
+            pe = BitConverter.ToInt32(d, 0x3C);
+            if (pe <= 0 || pe + 0x100 > d.Length) return false;
+            if (d[pe] != (byte)'P' || d[pe + 1] != (byte)'E' || d[pe + 2] != 0 || d[pe + 3] != 0) return false;
+            nsec = BitConverter.ToUInt16(d, pe + 6);
+            ushort osz = BitConverter.ToUInt16(d, pe + 20);
+            opt = pe + 24;
+            if (BitConverter.ToUInt16(d, opt) != 0x20B) return false;
+            imageBase = BitConverter.ToUInt64(d, opt + 24);
+            sectAlign = BitConverter.ToUInt32(d, opt + 32);
+            fileAlign = BitConverter.ToUInt32(d, opt + 36);
+            sizeOfHeaders = BitConverter.ToUInt32(d, opt + 60);
+            dirs = opt + 112;
+            secTable = opt + osz;
+            if (secTable + 40 * nsec > d.Length) return false;
+            for (int k = 0; k < nsec; k++)
+            {
+                int o = secTable + 40 * k;
+                string name = Encoding.ASCII.GetString(d, o, 8).TrimEnd('\0');
+                sections.Add(new PeFullSection
+                {
+                    Name = name,
+                    VirtualSize = BitConverter.ToUInt32(d, o + 8),
+                    VirtualAddress = BitConverter.ToUInt32(d, o + 12),
+                    RawSize = BitConverter.ToUInt32(d, o + 16),
+                    RawOffset = BitConverter.ToUInt32(d, o + 20)
+                });
+            }
+            return true;
+        }
+
+        private static int VaToFileOffset(ulong vaAddr, ulong imageBase, List<PeFullSection> sections)
+        {
+            if (vaAddr < imageBase) return -1;
+            ulong rva64 = vaAddr - imageBase;
+            if (rva64 > int.MaxValue) return -1;
+            uint rva = (uint)rva64;
+            for (int i = 0; i < sections.Count; i++)
+            {
+                var s = sections[i];
+                if (rva >= s.VirtualAddress && rva < s.VirtualAddress + s.RawSize)
+                    return (int)(s.RawOffset + (rva - s.VirtualAddress));
+            }
+            return -1;
+        }
+
+        private static string BytesToLowerHex(byte[] buf, int offset, int count)
+        {
+            var sb = new StringBuilder(count * 2);
+            for (int i = 0; i < count; i++)
+                sb.AppendFormat("{0:x2}", buf[offset + i]);
+            return sb.ToString();
+        }
+
+        private static Dictionary<string, List<DxbcDataRef>> ScanDxbcDataTable(byte[] d, ulong imageBase, List<PeFullSection> sections, out PeFullSection dataSec)
+        {
+            var map = new Dictionary<string, List<DxbcDataRef>>(StringComparer.OrdinalIgnoreCase);
+            dataSec = new PeFullSection();
+            bool foundData = false;
+            for (int i = 0; i < sections.Count; i++)
+            {
+                if (sections[i].Name == ".data") { dataSec = sections[i]; foundData = true; break; }
+            }
+            if (!foundData) return map;
+
+            int dlo = (int)dataSec.RawOffset;
+            int dhi = Math.Min(d.Length, dlo + (int)dataSec.RawSize);
+            for (int off = dlo; off <= dhi - 16; off += 8)
+            {
+                ulong sz64 = BitConverter.ToUInt64(d, off);
+                if (sz64 < 256 || sz64 > 2000000) continue;
+                ulong ptr = BitConverter.ToUInt64(d, off + 8);
+                if (ptr < imageBase || ptr >= imageBase + 0x20000000UL) continue;
+                int foff = VaToFileOffset(ptr, imageBase, sections);
+                int sz = (int)sz64;
+                if (foff < 0 || foff + sz > d.Length) continue;
+                if (d[foff] != (byte)'D' || d[foff + 1] != (byte)'X' || d[foff + 2] != (byte)'B' || d[foff + 3] != (byte)'C') continue;
+                if (BitConverter.ToUInt32(d, foff + 24) != (uint)sz) continue;
+                string hash = BytesToLowerHex(d, foff + 4, 16);
+                List<DxbcDataRef> list;
+                if (!map.TryGetValue(hash, out list))
+                {
+                    list = new List<DxbcDataRef>();
+                    map[hash] = list;
+                }
+                list.Add(new DxbcDataRef { DataOffset = off, BlobOffset = foff, Size = sz });
+            }
+            return map;
+        }
+
+        private static HashSet<uint> CollectDir64RelocRvas(byte[] d, int dirs, List<PeFullSection> sections)
+        {
+            var rvas = new HashSet<uint>();
+            uint relocRva = BitConverter.ToUInt32(d, dirs + 8 * 5);
+            uint relocSz = BitConverter.ToUInt32(d, dirs + 8 * 5 + 4);
+            if (relocRva == 0 || relocSz == 0) return rvas;
+            int off = -1;
+            for (int i = 0; i < sections.Count; i++)
+            {
+                var s = sections[i];
+                if (relocRva >= s.VirtualAddress && relocRva < s.VirtualAddress + s.RawSize)
+                {
+                    off = (int)(s.RawOffset + (relocRva - s.VirtualAddress));
+                    break;
+                }
+            }
+            if (off < 0) return rvas;
+            int end = Math.Min(d.Length, off + (int)relocSz);
+            while (off + 8 <= end)
+            {
+                uint pageRva = BitConverter.ToUInt32(d, off);
+                uint blkSz = BitConverter.ToUInt32(d, off + 4);
+                if (blkSz < 8 || off + (int)blkSz > end) break;
+                int n = (int)((blkSz - 8) / 2);
+                for (int i = 0; i < n; i++)
+                {
+                    ushort entry = BitConverter.ToUInt16(d, off + 8 + 2 * i);
+                    if ((entry >> 12) == 10) // IMAGE_REL_BASED_DIR64
+                        rvas.Add(pageRva + (uint)(entry & 0xFFF));
+                }
+                off += (int)blkSz;
+            }
+            return rvas;
+        }
+
+        private static CybomanManifest TryLoadCybomanManifest(string pakPath)
+        {
+            if (string.IsNullOrWhiteSpace(pakPath) || !File.Exists(pakPath)) return null;
+            try
+            {
+                using (var zf = ZipFile.OpenRead(pakPath))
+                {
+                    var entry = zf.GetEntry("manifest.json");
+                    if (entry == null) return null;
+                    using (var sr = new StreamReader(entry.Open(), Encoding.UTF8))
+                    {
+                        return Json.Deserialize<CybomanManifest>(sr.ReadToEnd());
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static CybomanExactSite ScanCybomanExact(byte[] data, string targetArch, string skipReason)
+        {
+            string pakPath = CybomanExactPakPath;
+            var site = new CybomanExactSite
+            {
+                PakPath = pakPath,
+                PakPresent = File.Exists(pakPath),
+                TargetArch = targetArch ?? "",
+                TargetArchLabel = targetArch == "rx6000" ? "RX 6000 (RDNA 2 / SM 6.4)" : (targetArch == "rx7000" ? "RX 7000 (RDNA 3 / SM 6.6)" : ""),
+                Available = false,
+                AlreadyPatched = false,
+                StatusSummary = "未检测到 cyboman_exact.pak 差量包"
+            };
+
+            if (!site.PakPresent)
+                return site;
+
+            var manifest = TryLoadCybomanManifest(pakPath);
+            if (manifest == null || manifest.targets == null || manifest.targets.Count == 0)
+            {
+                site.StatusSummary = "cyboman_exact.pak 清单解析失败";
+                return site;
+            }
+
+            int pe, opt, dirs, secTable;
+            ushort nsec;
+            ulong imageBase;
+            uint sectAlign, fileAlign, sizeOfHeaders;
+            List<PeFullSection> sections;
+            if (!TryParsePe64(data, out pe, out nsec, out opt, out imageBase, out sectAlign, out fileAlign, out sizeOfHeaders, out dirs, out secTable, out sections))
+            {
+                site.StatusSummary = "PE64 结构解析失败";
+                return site;
+            }
+
+            PeFullSection dataSec;
+            var dxbcMap = ScanDxbcDataTable(data, imageBase, sections, out dataSec);
+            bool hasFsr4Sec = false;
+            for (int i = 0; i < sections.Count; i++)
+                if (sections[i].Name == ".fsr4") { hasFsr4Sec = true; break; }
+
+            // If targetArch is omitted or unsupported, still detect whether ANY target pack is already patched
+            if (string.IsNullOrEmpty(targetArch) || !manifest.targets.ContainsKey(targetArch))
+            {
+                if (hasFsr4Sec)
+                {
+                    foreach (var kv in manifest.targets)
+                    {
+                        var t = kv.Value;
+                        if (t == null || t.entries == null || t.entries.Count == 0) continue;
+                        int mp = 0, refs = 0;
+                        foreach (var e in t.entries)
+                        {
+                            List<DxbcDataRef> rlist;
+                            if (dxbcMap.TryGetValue(e.new_hash, out rlist) && rlist.Count > 0 && rlist[0].Size == e.new_size)
+                            {
+                                mp++;
+                                refs += rlist.Count;
+                            }
+                        }
+                        if (mp == t.entries.Count)
+                        {
+                            site.TargetArch = kv.Key;
+                            site.TargetArchLabel = t.arch_name ?? kv.Key;
+                            site.Available = true;
+                            site.AlreadyPatched = true;
+                            site.TotalShaders = t.entries.Count;
+                            site.MatchedPatchedShaders = mp;
+                            site.DataRefCount = refs;
+                            site.StatusSummary = string.Format("已生效（{0} · {1} 个着色器 / {2} 处引用）", kv.Key.ToUpperInvariant(), mp, refs);
+                            return site;
+                        }
+                    }
+                }
+                site.StatusSummary = !string.IsNullOrEmpty(skipReason)
+                    ? skipReason
+                    : "当前显卡架构暂不支持 Cyboman Exact 加速包（仅支持 RX 6000 / RX 7000 独显）";
+                return site;
+            }
+
+            var target = manifest.targets[targetArch];
+            if (target == null || target.entries == null || target.entries.Count == 0)
+            {
+                site.StatusSummary = "差量包缺少目标架构条目：" + targetArch;
+                return site;
+            }
+
+            int origMatched = 0, patchedMatched = 0, refCount = 0;
+            foreach (var e in target.entries)
+            {
+                List<DxbcDataRef> rOrig, rNew;
+                bool hasO = dxbcMap.TryGetValue(e.orig_hash, out rOrig) && rOrig.Count > 0 && rOrig[0].Size == e.orig_size;
+                bool hasN = dxbcMap.TryGetValue(e.new_hash, out rNew) && rNew.Count > 0 && rNew[0].Size == e.new_size;
+                if (hasN) { patchedMatched++; refCount += rNew.Count; }
+                else if (hasO) { origMatched++; refCount += rOrig.Count; }
+            }
+
+            site.TotalShaders = target.entries.Count;
+            site.MatchedOriginalShaders = origMatched;
+            site.MatchedPatchedShaders = patchedMatched;
+            site.DataRefCount = refCount;
+            if (!string.IsNullOrEmpty(target.arch_name)) site.TargetArchLabel = target.arch_name;
+
+            if (patchedMatched == target.entries.Count && origMatched == 0 && hasFsr4Sec)
+            {
+                site.Available = true;
+                site.AlreadyPatched = true;
+                site.StatusSummary = string.Format("已生效（{0} · {1} 个着色器 / {2} 处引用）", targetArch.ToUpperInvariant(), patchedMatched, refCount);
+            }
+            else if (origMatched == target.entries.Count && patchedMatched == 0 && !hasFsr4Sec)
+            {
+                site.Available = true;
+                site.AlreadyPatched = false;
+                site.StatusSummary = string.Format("就绪（{0} · {1} 个着色器 / {2} 处引用 · 驱动 {3}）", targetArch.ToUpperInvariant(), origMatched, refCount, manifest.target_driver_file_version ?? "");
+            }
+            else if (patchedMatched > 0 || hasFsr4Sec)
+            {
+                site.Available = false;
+                site.PartialOrMismatch = true;
+                site.StatusSummary = string.Format("检测到不完整或错配的 Cyboman Exact 状态（已注入 {0}/{1}），请先恢复原版驱动", patchedMatched, target.entries.Count);
+            }
+            else
+            {
+                site.Available = false;
+                site.StatusSummary = string.Format("当前驱动版本与 cyboman_exact.pak 不匹配（匹配 {0}/{1}，需驱动 {2}）", origMatched, target.entries.Count, manifest.target_driver_file_version ?? "2.4.0.4541");
+            }
+            return site;
+        }
+
+        private static byte[] ApplyCybomanExactBuffer(byte[] origData, string pakPath, string targetArch,
+            out int inPlaceCount, out int movedCount, out int totalRefs, out string error)
+        {
+            inPlaceCount = 0; movedCount = 0; totalRefs = 0; error = "";
+            if (string.IsNullOrWhiteSpace(pakPath) || !File.Exists(pakPath))
+            {
+                error = "未找到 cyboman_exact.pak 差量包。";
+                return null;
+            }
+
+            int pe, opt, dirs, secTable;
+            ushort nsec;
+            ulong imageBase;
+            uint sectAlign, fileAlign, sizeOfHeaders;
+            List<PeFullSection> sections;
+            if (!TryParsePe64(origData, out pe, out nsec, out opt, out imageBase, out sectAlign, out fileAlign, out sizeOfHeaders, out dirs, out secTable, out sections))
+            {
+                error = "PE64 头解析失败。";
+                return null;
+            }
+            for (int i = 0; i < sections.Count; i++)
+            {
+                if (sections[i].Name == ".fsr4")
+                {
+                    error = "目标 DLL 已包含 .fsr4 节区，请先恢复原版驱动。";
+                    return null;
+                }
+            }
+
+            var relocRvas = CollectDir64RelocRvas(origData, dirs, sections);
+            PeFullSection dataSec;
+            var dxbcMap = ScanDxbcDataTable(origData, imageBase, sections, out dataSec);
+            if (dataSec.RawSize == 0)
+            {
+                error = "未找到 .data 节区。";
+                return null;
+            }
+
+            var replBlobs = new Dictionary<string, Tuple<CybomanShaderEntry, byte[]>>(StringComparer.OrdinalIgnoreCase);
+            CybomanTargetManifest target;
+            using (var zf = ZipFile.OpenRead(pakPath))
+            {
+                var me = zf.GetEntry("manifest.json");
+                if (me == null) { error = "cyboman_exact.pak 缺少 manifest.json。"; return null; }
+                CybomanManifest manifest;
+                using (var sr = new StreamReader(me.Open(), Encoding.UTF8))
+                    manifest = Json.Deserialize<CybomanManifest>(sr.ReadToEnd());
+                if (manifest == null || manifest.targets == null || !manifest.targets.TryGetValue(targetArch, out target) || target == null || target.entries == null)
+                {
+                    error = "cyboman_exact.pak 不含架构分区：" + targetArch;
+                    return null;
+                }
+                using (var sha = SHA256.Create())
+                {
+                    foreach (var e in target.entries)
+                    {
+                        var ze = zf.GetEntry(e.entry_path);
+                        if (ze == null) { error = "差量包缺少着色器条目：" + e.entry_path; return null; }
+                        byte[] blob;
+                        using (var zs = ze.Open())
+                        using (var ms = new MemoryStream())
+                        {
+                            zs.CopyTo(ms);
+                            blob = ms.ToArray();
+                        }
+                        if (blob.Length != e.new_size || blob.Length < 32 ||
+                            blob[0] != (byte)'D' || blob[1] != (byte)'X' || blob[2] != (byte)'B' || blob[3] != (byte)'C' ||
+                            BitConverter.ToUInt32(blob, 24) != (uint)blob.Length)
+                        {
+                            error = "着色器容器格式校验失败：" + e.entry_path;
+                            return null;
+                        }
+                        string actualHash = BytesToLowerHex(blob, 4, 16);
+                        if (!string.Equals(actualHash, e.new_hash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            error = "着色器 DXBC 哈希校验失败：" + e.entry_path;
+                            return null;
+                        }
+                        byte[] digest = sha.ComputeHash(blob);
+                        var sb = new StringBuilder(64);
+                        for (int k = 0; k < digest.Length; k++) sb.AppendFormat("{0:X2}", digest[k]);
+                        if (!string.Equals(sb.ToString(), e.new_sha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            error = "着色器 SHA256 校验失败：" + e.entry_path;
+                            return null;
+                        }
+                        replBlobs[e.orig_hash] = Tuple.Create(e, blob);
+                    }
+                }
+            }
+
+            // Verify all orig_hash entries exist in .data and all pointer RVAs are covered by .reloc
+            var refsToPatch = new List<Tuple<string, List<DxbcDataRef>, byte[]>>();
+            foreach (var kv in replBlobs)
+            {
+                List<DxbcDataRef> rlist;
+                if (!dxbcMap.TryGetValue(kv.Key, out rlist) || rlist.Count == 0)
+                {
+                    error = "驱动中未找到预期着色器哈希：" + kv.Key;
+                    return null;
+                }
+                int expectedOrigSize = kv.Value.Item1.orig_size;
+                for (int i = 0; i < rlist.Count; i++)
+                {
+                    if (rlist[i].Size != expectedOrigSize)
+                    {
+                        error = "驱动着色器长度与清单不一致：" + kv.Key;
+                        return null;
+                    }
+                    uint ptrRva = dataSec.VirtualAddress + (uint)(rlist[i].DataOffset + 8 - (int)dataSec.RawOffset);
+                    if (!relocRvas.Contains(ptrRva))
+                    {
+                        error = string.Format("重定位表未覆盖 .data 指针 RVA 0x{0:X} ({1})", ptrRva, kv.Key);
+                        return null;
+                    }
+                }
+                refsToPatch.Add(Tuple.Create(kv.Key, rlist, kv.Value.Item2));
+                totalRefs += rlist.Count;
+            }
+
+            // Copy base buffer and strip trailing SecurityDir
+            int baseLen = origData.Length;
+            uint secDirOff = BitConverter.ToUInt32(origData, dirs + 8 * 4);
+            uint secDirSize = BitConverter.ToUInt32(origData, dirs + 8 * 4 + 4);
+            if (secDirOff != 0)
+            {
+                if ((long)secDirOff + secDirSize == origData.Length)
+                    baseLen = (int)secDirOff;
+            }
+            byte[] work = new byte[baseLen];
+            Buffer.BlockCopy(origData, 0, work, 0, baseLen);
+            // Clear SecurityDir (RVA=0, Size=0)
+            Array.Clear(work, dirs + 8 * 4, 8);
+
+            var appended = new MemoryStream();
+            var moved = new List<Tuple<List<DxbcDataRef>, int, int>>(); // (rlist, offInFsr4, newSize)
+
+            foreach (var item in refsToPatch)
+            {
+                var rlist = item.Item2;
+                byte[] newBlob = item.Item3;
+                int origSz = rlist[0].Size;
+                if (newBlob.Length <= origSz)
+                {
+                    var writtenBlobs = new HashSet<int>();
+                    for (int i = 0; i < rlist.Count; i++)
+                    {
+                        int bo = rlist[i].BlobOffset;
+                        if (writtenBlobs.Add(bo))
+                        {
+                            Buffer.BlockCopy(newBlob, 0, work, bo, newBlob.Length);
+                            if (origSz > newBlob.Length)
+                                Array.Clear(work, bo + newBlob.Length, origSz - newBlob.Length);
+                        }
+                        Buffer.BlockCopy(BitConverter.GetBytes((ulong)newBlob.Length), 0, work, rlist[i].DataOffset, 8);
+                    }
+                    inPlaceCount++;
+                }
+                else
+                {
+                    while ((appended.Length % 16) != 0) appended.WriteByte(0);
+                    int offInFsr4 = (int)appended.Length;
+                    appended.Write(newBlob, 0, newBlob.Length);
+                    moved.Add(Tuple.Create(rlist, offInFsr4, newBlob.Length));
+                    movedCount++;
+                }
+            }
+
+            byte[] appBytes = appended.ToArray();
+            if (appBytes.Length == 0)
+            {
+                string wmOnly;
+                TryPatchCybomanWatermarkInPlace(work, sections, targetArch, out wmOnly);
+                return work;
+            }
+
+            if (secTable + 40 * (nsec + 1) > sizeOfHeaders)
+            {
+                error = "PE 节区头表无足够空间追加 .fsr4 节区。";
+                return null;
+            }
+
+            uint maxVaEnd = 0, maxRawEnd = 0;
+            for (int i = 0; i < sections.Count; i++)
+            {
+                uint ve = sections[i].VirtualAddress + sections[i].VirtualSize;
+                if (ve > maxVaEnd) maxVaEnd = ve;
+                uint re = sections[i].RawOffset + sections[i].RawSize;
+                if (re > maxRawEnd) maxRawEnd = re;
+            }
+            uint newVa = ((maxVaEnd + sectAlign - 1) / sectAlign) * sectAlign;
+            uint rawBase = Math.Max(maxRawEnd, (uint)work.Length);
+            uint newRawOff = ((rawBase + fileAlign - 1) / fileAlign) * fileAlign;
+            uint newRawSize = (((uint)appBytes.Length + fileAlign - 1) / fileAlign) * fileAlign;
+            uint newSizeOfImage = ((newVa + (uint)appBytes.Length + sectAlign - 1) / sectAlign) * sectAlign;
+
+            byte[] finalBuf = new byte[newRawOff + newRawSize];
+            Buffer.BlockCopy(work, 0, finalBuf, 0, work.Length);
+            Buffer.BlockCopy(appBytes, 0, finalBuf, (int)newRawOff, appBytes.Length);
+
+            // Write .fsr4 section header
+            int shOff = secTable + 40 * nsec;
+            Array.Clear(finalBuf, shOff, 40);
+            byte[] secName = Encoding.ASCII.GetBytes(".fsr4");
+            Buffer.BlockCopy(secName, 0, finalBuf, shOff, secName.Length);
+            Buffer.BlockCopy(BitConverter.GetBytes((uint)appBytes.Length), 0, finalBuf, shOff + 8, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(newVa), 0, finalBuf, shOff + 12, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(newRawSize), 0, finalBuf, shOff + 16, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(newRawOff), 0, finalBuf, shOff + 20, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(0x40000040u), 0, finalBuf, shOff + 36, 4); // CNT_INITIALIZED_DATA | MEM_READ
+
+            // Update NumberOfSections, SizeOfImage, SizeOfInitializedData
+            Buffer.BlockCopy(BitConverter.GetBytes((ushort)(nsec + 1)), 0, finalBuf, pe + 6, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(newSizeOfImage), 0, finalBuf, opt + 56, 4);
+            uint oldInitData = BitConverter.ToUInt32(finalBuf, opt + 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(oldInitData + newRawSize), 0, finalBuf, opt + 8, 4);
+
+            // Update all moved .data [size, ptr] entries
+            foreach (var m in moved)
+            {
+                ulong newPtr = imageBase + newVa + (ulong)m.Item2;
+                byte[] szBytes = BitConverter.GetBytes((ulong)m.Item3);
+                byte[] ptrBytes = BitConverter.GetBytes(newPtr);
+                foreach (var r in m.Item1)
+                {
+                    Buffer.BlockCopy(szBytes, 0, finalBuf, r.DataOffset, 8);
+                    Buffer.BlockCopy(ptrBytes, 0, finalBuf, r.DataOffset + 8, 8);
+                }
+            }
+            string wm;
+            TryPatchCybomanWatermarkInPlace(finalBuf, sections, targetArch, out wm);
+            return finalBuf;
+        }
+
+        public static PatchScanResult ScanAmdxcffx(string filePath, string cybomanArch = null, string cybomanSkipReason = null)
         {
             if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
                 return new PatchScanResult { State = PatchScanState.FileNotFound, Message = "文件不存在" };
@@ -1467,6 +2231,7 @@ namespace NovaFSR
                     {
                         var crashFix = ScanDeltaForceCrashFix(data, execSections);
                         var liteModel = ScanFsr4LiteModel(data);
+                        var cybomanExact = ScanCybomanExact(data, cybomanArch, cybomanSkipReason);
                         foreach (var kv in candidates)
                         {
                             bool alreadyPatched = kv.Value.Item1;
@@ -1481,6 +2246,7 @@ namespace NovaFSR
                                 PatchedBytes = patchBytes,
                                 CrashFix = crashFix,
                                 LiteModel = liteModel,
+                                CybomanExact = cybomanExact,
                                 Message = string.Format("{0} · {1} 节偏移 0x{2:X}", rule.Name, secName, kv.Key)
                             };
                         }
@@ -1618,14 +2384,132 @@ namespace NovaFSR
             }
         }
 
-        // ==================== Apply Temporary Patch (P2 PublicKey + P3 DeltaForce Fix + P4 FSR 4.1.2 Lite) ====================
-        public static OperationResult ApplyPatch(AmdGpuInfo gpu, bool enableBootSelfHeal, bool enableDeltaForceCrashFix = true, bool enableFsr4LiteModel = false)
+        // ==================== Core In-Memory Patch Builder (Shared by ApplyPatch & Offline Verification) ====================
+        private static byte[] BuildPatchedDriverBytes(byte[] origData, PatchScanResult scan, bool applyCrashFix, bool applyLiteModel,
+            bool applyCybomanExact, string cybomanArch, out int cyboInPlace, out int cyboMoved, out int cyboRefs, out string error)
+        {
+            cyboInPlace = 0; cyboMoved = 0; cyboRefs = 0; error = "";
+            if (origData == null || scan == null || scan.OriginalBytes == null || scan.PatchedBytes == null)
+            {
+                error = "补丁上下文无效。";
+                return null;
+            }
+            if (scan.PatchOffset < 0 || scan.PatchOffset + scan.OriginalBytes.Length > origData.Length ||
+                !BytesMatchAt(origData, scan.PatchOffset, scan.OriginalBytes))
+            {
+                error = "写入前二次校验失败，目标字节与预期不符。";
+                return null;
+            }
+
+            byte[] buf = new byte[origData.Length];
+            Buffer.BlockCopy(origData, 0, buf, 0, origData.Length);
+
+            // P2 (Public Key bypass)
+            Buffer.BlockCopy(scan.PatchedBytes, 0, buf, scan.PatchOffset, scan.PatchedBytes.Length);
+
+            // P3 (DeltaForce PPTZeroCopy Safe-Skip)
+            if (applyCrashFix)
+            {
+                var cf = scan.CrashFix;
+                byte[] newSize = new byte[] { 0x00, 0xB2, 0x06, 0x00 }; // 0x6B200
+                Buffer.BlockCopy(newSize, 0, buf, cf.WrapperSizeImmRaw, 4);
+
+                byte[] stub = BuildDeltaForceCrashFixStub(cf.ReturnTargetRva, cf.CaveRva);
+                Buffer.BlockCopy(stub, 0, buf, cf.CaveRaw, stub.Length);
+
+                byte[] jmpHook = new byte[5];
+                jmpHook[0] = 0xE9;
+                int relFwd = (int)((long)cf.CaveRva - (long)(cf.HookSiteRva + 5));
+                Buffer.BlockCopy(BitConverter.GetBytes(relFwd), 0, jmpHook, 1, 4);
+                Buffer.BlockCopy(jmpHook, 0, buf, cf.HookSiteRaw, jmpHook.Length);
+
+                if (cf.TextNewVirtualSize > cf.TextOriginalVirtualSize)
+                {
+                    Buffer.BlockCopy(BitConverter.GetBytes(cf.TextNewVirtualSize), 0, buf, cf.TextSectionHeaderOff + 8, 4);
+                }
+            }
+
+            // P4 (FSR 4.1.2 Lite) vs P5 (Cyboman Exact) - mutually exclusive
+            if (applyLiteModel)
+            {
+                foreach (var entry in scan.LiteModel.Entries)
+                {
+                    byte[] patchData = entry.IsLite ? Fsr4LiteAllowBytes : Fsr4FullDisableBytes;
+                    Buffer.BlockCopy(patchData, 0, buf, entry.CanProvideRaw, patchData.Length);
+                }
+            }
+            else if (applyCybomanExact)
+            {
+                string cyboErr;
+                byte[] expanded = ApplyCybomanExactBuffer(buf, CybomanExactPakPath, cybomanArch,
+                    out cyboInPlace, out cyboMoved, out cyboRefs, out cyboErr);
+                if (expanded == null)
+                {
+                    error = "Cyboman Exact 着色器注入失败：" + cyboErr;
+                    return null;
+                }
+                buf = expanded;
+            }
+
+            return buf;
+        }
+
+        /// <summary>Offline regression helper: applies P2+(P3)+(P4 or P5) to a standalone temporary DLL copy without touching DriverStore.</summary>
+        public static OperationResult ApplyPatchToStandaloneCopy(string filePath, string cybomanArch, bool enableDeltaForceCrashFix, Fsr4ModelMode modelMode)
+        {
+            var scan = ScanAmdxcffx(filePath, cybomanArch, null);
+            if (scan.State != PatchScanState.OriginalPatchable)
+                return OperationResult.Fail("无法修补测试副本：" + scan.Message);
+
+            bool applyCrashFix = enableDeltaForceCrashFix && scan.CrashFix != null && scan.CrashFix.Available && !scan.CrashFix.AlreadyPatched;
+            bool applyLiteModel = modelMode == Fsr4ModelMode.Lite && scan.LiteModel != null && scan.LiteModel.Available && !scan.LiteModel.AlreadyPatched;
+            bool applyCybomanExact = modelMode == Fsr4ModelMode.CybomanExact && scan.CybomanExact != null && scan.CybomanExact.Available && !scan.CybomanExact.AlreadyPatched;
+            if (modelMode == Fsr4ModelMode.CybomanExact && !applyCybomanExact)
+                return OperationResult.Fail("Cyboman Exact 不可用：" + (scan.CybomanExact != null ? scan.CybomanExact.StatusSummary : "null"));
+
+            byte[] origData = File.ReadAllBytes(filePath);
+            int inPlace, moved, refs;
+            string err;
+            byte[] patched = BuildPatchedDriverBytes(origData, scan, applyCrashFix, applyLiteModel, applyCybomanExact, cybomanArch,
+                out inPlace, out moved, out refs, out err);
+            if (patched == null) return OperationResult.Fail(err);
+
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                fs.SetLength(patched.Length);
+                fs.Seek(0, SeekOrigin.Begin);
+                fs.Write(patched, 0, patched.Length);
+                int csOff; uint newCs;
+                if (NativeWin32.TryComputePeCheckSum(fs, out csOff, out newCs))
+                {
+                    fs.Seek(csOff, SeekOrigin.Begin);
+                    fs.Write(BitConverter.GetBytes(newCs), 0, 4);
+                }
+                fs.Flush(true);
+            }
+
+            var post = ScanAmdxcffx(filePath, cybomanArch, null);
+            bool cfOk = !applyCrashFix || (post.CrashFix != null && post.CrashFix.AlreadyPatched);
+            bool liteOk = !applyLiteModel || (post.LiteModel != null && post.LiteModel.AlreadyPatched);
+            bool cyboOk = !applyCybomanExact || (post.CybomanExact != null && post.CybomanExact.AlreadyPatched);
+            if (post.State != PatchScanState.Patched || !cfOk || !liteOk || !cyboOk)
+                return OperationResult.Fail("写入后重扫校验失败");
+            return OperationResult.Ok(string.Format("OK: mode={0}, cf={1}, lite={2}, cybo={3} (inPlace={4}, moved={5}, refs={6})",
+                modelMode, applyCrashFix, applyLiteModel, applyCybomanExact, inPlace, moved, refs));
+        }
+
+        // ==================== Apply Temporary Patch (P2 PublicKey + P3 DeltaForce Fix + P4 Lite / P5 Cyboman Exact) ====================
+        public static OperationResult ApplyPatch(AmdGpuInfo gpu, bool enableBootSelfHeal, bool enableDeltaForceCrashFix = true, bool enableFsr4LiteModel = false, Fsr4ModelMode? modelModeOverride = null)
         {
             if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath) || !File.Exists(gpu.AmdxcffxPath))
                 return OperationResult.Fail("未找到有效的 amdxcffx64.dll 文件。");
 
             if (!NativeWin32.IsAdministrator())
                 return OperationResult.Fail("需要管理员权限才能操作 DriverStore 驱动文件。");
+
+            Fsr4ModelMode effectiveMode = modelModeOverride.HasValue
+                ? modelModeOverride.Value
+                : (enableFsr4LiteModel ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
 
             string targetPath = Path.GetFullPath(gpu.AmdxcffxPath);
 
@@ -1636,8 +2520,10 @@ namespace NovaFSR
                 return OperationResult.Fail("目标驱动文件正被以下进程占用，请先关闭后重试。", locks);
             }
 
-            // 2. Fresh scan
-            var scan = ScanAmdxcffx(targetPath);
+            // 2. Fresh scan (with Cyboman target arch detection)
+            string archLabel, skipReason;
+            string targetArch = DetectCybomanTargetArch(gpu, out archLabel, out skipReason);
+            var scan = ScanAmdxcffx(targetPath, targetArch, skipReason);
             if (scan.State == PatchScanState.Patched)
             {
                 var existingState = LoadState();
@@ -1699,12 +2585,23 @@ namespace NovaFSR
                 return OperationResult.Fail("备份原文件安全权限 (SDDL) 失败：" + ex.Message);
             }
 
-            // 6. Save pending recovery state & arm SYSTEM boot recovery task BEFORE mutating the file
+            // 6. Prepare patched image in memory BEFORE mutating DriverStore (atomic safety)
             bool applyCrashFix = enableDeltaForceCrashFix && scan.CrashFix != null && scan.CrashFix.Available && !scan.CrashFix.AlreadyPatched;
-            bool applyLiteModel = enableFsr4LiteModel && scan.LiteModel != null && scan.LiteModel.Available && !scan.LiteModel.AlreadyPatched;
+            bool applyLiteModel = effectiveMode == Fsr4ModelMode.Lite && scan.LiteModel != null && scan.LiteModel.Available && !scan.LiteModel.AlreadyPatched;
+            bool applyCybomanExact = effectiveMode == Fsr4ModelMode.CybomanExact && scan.CybomanExact != null && scan.CybomanExact.Available && !scan.CybomanExact.AlreadyPatched;
+
+            byte[] origBytes = File.ReadAllBytes(targetPath);
+            int cyboInPlace, cyboMoved, cyboRefs;
+            string buildErr;
+            byte[] patchedBytes = BuildPatchedDriverBytes(origBytes, scan, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch,
+                out cyboInPlace, out cyboMoved, out cyboRefs, out buildErr);
+            if (patchedBytes == null)
+                return OperationResult.Fail(buildErr);
+
             string ruleSummary = scan.RuleName;
             if (applyCrashFix) ruleSummary += " + 三角洲防闪退(P3)";
             if (applyLiteModel) ruleSummary += " + FSR 4.1.2 Lite(P4)";
+            if (applyCybomanExact) ruleSummary += " + Cyboman Exact(P5:" + targetArch + ")";
             var state = new GuardState
             {
                 PendingRecovery = true,
@@ -1731,7 +2628,7 @@ namespace NovaFSR
             }
             SaveState(state);
 
-            // 7. Apply P2 (+ optional P3 DeltaForce PPTZeroCopy safe-skip) + PE CheckSum update
+            // 7. Write patched buffer + recompute PE CheckSum
             bool wrote = false;
             FileAttributes origAttrs = File.GetAttributes(targetPath);
             try
@@ -1742,61 +2639,10 @@ namespace NovaFSR
 
                 using (var fs = new FileStream(targetPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                 {
-                    // Verify P2 original bytes
-                    fs.Seek(scan.PatchOffset, SeekOrigin.Begin);
-                    byte[] verifyBuf = new byte[scan.OriginalBytes.Length];
-                    if (fs.Read(verifyBuf, 0, verifyBuf.Length) != verifyBuf.Length)
-                        throw new IOException("无法读取补丁偏移处的原始字节。");
-                    for (int i = 0; i < verifyBuf.Length; i++)
-                    {
-                        if (verifyBuf[i] != scan.OriginalBytes[i])
-                            throw new InvalidOperationException("写入前二次校验失败，目标字节与预期不符。");
-                    }
+                    fs.SetLength(patchedBytes.Length);
+                    fs.Seek(0, SeekOrigin.Begin);
+                    fs.Write(patchedBytes, 0, patchedBytes.Length);
 
-                    // Write P2 (Public Key bypass)
-                    fs.Seek(scan.PatchOffset, SeekOrigin.Begin);
-                    fs.Write(scan.PatchedBytes, 0, scan.PatchedBytes.Length);
-
-                    // Write P3 (DeltaForce PPTZeroCopy Safe-Skip: expand 24-byte ExternalContext wrapper -> 0x6B200,
-                    // set [wrapper+0x40]=0 and [wrapper+0x6B1F4]=1 via clean 23-byte .text trampoline)
-                    if (applyCrashFix)
-                    {
-                        var cf = scan.CrashFix;
-                        byte[] newSize = new byte[] { 0x00, 0xB2, 0x06, 0x00 }; // 0x6B200
-                        fs.Seek(cf.WrapperSizeImmRaw, SeekOrigin.Begin);
-                        fs.Write(newSize, 0, 4);
-
-                        byte[] stub = BuildDeltaForceCrashFixStub(cf.ReturnTargetRva, cf.CaveRva);
-                        fs.Seek(cf.CaveRaw, SeekOrigin.Begin);
-                        fs.Write(stub, 0, stub.Length);
-
-                        byte[] jmpHook = new byte[5];
-                        jmpHook[0] = 0xE9;
-                        int relFwd = (int)((long)cf.CaveRva - (long)(cf.HookSiteRva + 5));
-                        Buffer.BlockCopy(BitConverter.GetBytes(relFwd), 0, jmpHook, 1, 4);
-                        fs.Seek(cf.HookSiteRaw, SeekOrigin.Begin);
-                        fs.Write(jmpHook, 0, jmpHook.Length);
-
-                        // Expand .text VirtualSize inside existing RawSize so PE headers cover the trampoline
-                        if (cf.TextNewVirtualSize > cf.TextOriginalVirtualSize)
-                        {
-                            fs.Seek(cf.TextSectionHeaderOff + 8, SeekOrigin.Begin);
-                            fs.Write(BitConverter.GetBytes(cf.TextNewVirtualSize), 0, 4);
-                        }
-                    }
-
-                    // Write P4 (Force FSR 4.1.2 Lite SM 6.4 model for all AMD GPUs: disable full providers & allow FSR4Lite_Int8)
-                    if (applyLiteModel)
-                    {
-                        foreach (var entry in scan.LiteModel.Entries)
-                        {
-                            byte[] patchData = entry.IsLite ? Fsr4LiteAllowBytes : Fsr4FullDisableBytes;
-                            fs.Seek(entry.CanProvideRaw, SeekOrigin.Begin);
-                            fs.Write(patchData, 0, patchData.Length);
-                        }
-                    }
-
-                    // Recalculate and update PE OptionalHeader.CheckSum for image header consistency
                     int csOff;
                     uint newCs;
                     if (NativeWin32.TryComputePeCheckSum(fs, out csOff, out newCs))
@@ -1827,13 +2673,14 @@ namespace NovaFSR
                 try { NativeWin32.ApplyFileSddl(targetPath, origSddl); } catch { }
             }
 
-            // 8. Verify post-patch hash and bytes (P2, P3 and P4 if enabled)
+            // 8. Verify post-patch hash and bytes (P2, P3, P4/P5)
             string newSha = ComputeSha256(targetPath);
-            var postScan = ScanAmdxcffx(targetPath);
+            var postScan = ScanAmdxcffx(targetPath, targetArch, skipReason);
             bool crashFixOk = !applyCrashFix || (postScan.CrashFix != null && postScan.CrashFix.AlreadyPatched);
             bool liteModelOk = !applyLiteModel || (postScan.LiteModel != null && postScan.LiteModel.AlreadyPatched);
+            bool cyboOk = !applyCybomanExact || (postScan.CybomanExact != null && postScan.CybomanExact.AlreadyPatched);
             if (string.Equals(newSha, origSha, StringComparison.OrdinalIgnoreCase) ||
-                postScan.State != PatchScanState.Patched || !crashFixOk || !liteModelOk)
+                postScan.State != PatchScanState.Patched || !crashFixOk || !liteModelOk || !cyboOk)
             {
                 RestoreOriginal(false);
                 return OperationResult.Fail("补丁写入后校验未通过，已自动回滚至官方原版。");
@@ -1841,13 +2688,15 @@ namespace NovaFSR
 
             state.PatchedSha256 = newSha;
             SaveState(state);
-            AppendLog("guard.log", string.Format("Applied patch P2=0x{0:X}, P3_CrashFix={1}, P4_Fsr4Lite={2} -> {3} | BootTask={4}",
-                scan.PatchOffset, applyCrashFix, applyLiteModel, targetPath, state.BootTaskArmed));
+            AppendLog("guard.log", string.Format("Applied patch P2=0x{0:X}, P3_CrashFix={1}, P4_Fsr4Lite={2}, P5_CybomanExact={3}({4},inPlace={5},moved={6},refs={7}) -> {8} | BootTask={9}",
+                scan.PatchOffset, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch, cyboInPlace, cyboMoved, cyboRefs, targetPath, state.BootTaskArmed));
 
             var extras = new List<string>();
             if (applyCrashFix) extras.Add("三角洲防闪退内核修复");
+            if (applyCybomanExact) extras.Add(string.Format("Cyboman Exact 加速 ({0} · {1} 个着色器)", targetArch.ToUpperInvariant(), cyboInPlace + cyboMoved));
+            else if (effectiveMode == Fsr4ModelMode.CybomanExact) extras.Add("Cyboman Exact 已跳过：" + (scan.CybomanExact != null ? scan.CybomanExact.StatusSummary : skipReason));
             if (applyLiteModel) extras.Add("FSR 4.1.2 Lite 高性能模型");
-            else if (enableFsr4LiteModel) extras.Add("当前驱动不含 4.1.2 Lite，已使用默认模型");
+            else if (effectiveMode == Fsr4ModelMode.Lite) extras.Add("当前驱动不含 4.1.2 Lite，已使用默认模型");
             string extraText = extras.Count > 0 ? ("（" + string.Join(" · ", extras.ToArray()) + "）") : "";
 
             return OperationResult.Ok(string.Format("FSR 4 补丁已生效{0}{1}",
@@ -2615,7 +3464,7 @@ namespace NovaFSR
 
                 AppendLog("guard.log", "Fsr4Watermark=" + enable);
                 return OperationResult.Ok(enable
-                    ? "已开启 FSR 4 超分水印（MLSR-WATERMARK=1）。完全不修改游戏文件；请重启游戏启动器与游戏，开启 FSR 后即可看到当前模型标识（如 FSR4-i8-2 / FSR4L-i8）。"
+                    ? "已开启 FSR 4 超分水印（MLSR-WATERMARK=1）。完全不修改游戏文件；请重启游戏启动器与游戏，开启 FSR 后即可看到当前模型标识（如 FSR4 / FSR4-i8-2 / FSR4-C8-2 / FSR4-C8 / FSR4L-i8）。"
                     : "已关闭 FSR 4 超分水印（已彻底移除 MLSR-WATERMARK）。重启游戏后水印消失。");
             }
             catch (Exception ex)
@@ -2755,6 +3604,8 @@ namespace NovaFSR
                     sb.AppendLine("    CrashFix: Avail=" + g.Scan.CrashFix.Available + " | Patched=" + g.Scan.CrashFix.AlreadyPatched);
                 if (g.Scan != null && g.Scan.LiteModel != null)
                     sb.AppendLine("    Fsr4Lite: Avail=" + g.Scan.LiteModel.Available + " | Patched=" + g.Scan.LiteModel.AlreadyPatched + " | " + g.Scan.LiteModel.StatusSummary);
+                if (g.Scan != null && g.Scan.CybomanExact != null)
+                    sb.AppendLine("    CybomanExact: Pak=" + g.Scan.CybomanExact.PakPresent + " | Arch=" + g.Scan.CybomanExact.TargetArch + " | Avail=" + g.Scan.CybomanExact.Available + " | Patched=" + g.Scan.CybomanExact.AlreadyPatched + " | " + g.Scan.CybomanExact.StatusSummary);
             }
 
             var dxgiList = NativeWin32.QueryDxgiAdapterSummaries();

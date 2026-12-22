@@ -260,7 +260,7 @@ def main():
     with zipfile.ZipFile(PAK_PATH, "r") as zf:
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         with tempfile.TemporaryDirectory() as td:
-            for arch in ("rx6000", "rx7000"):
+            for arch in ("rx6000", "rx7000", "rx9000"):
                 test_arch(orig_bytes, zf, manifest, arch, td)
 
             # Verify backup restore copy matches ORIG_SHA256 byte-for-byte

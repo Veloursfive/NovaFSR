@@ -38,6 +38,7 @@ try {
         @{ Name = "P2+P3 (Default)";          Arch = "rx6000"; Mode = [NovaFSR.Fsr4ModelMode]::Default;      ExpectLite = $false; ExpectCybo = $false },
         @{ Name = "P2+P3+P5 (Cyboman rx6000)"; Arch = "rx6000"; Mode = [NovaFSR.Fsr4ModelMode]::CybomanExact; ExpectLite = $false; ExpectCybo = $true  },
         @{ Name = "P2+P3+P5 (Cyboman rx7000)"; Arch = "rx7000"; Mode = [NovaFSR.Fsr4ModelMode]::CybomanExact; ExpectLite = $false; ExpectCybo = $true  },
+        @{ Name = "P2+P3+P5 (Cyboman rx9000)"; Arch = "rx9000"; Mode = [NovaFSR.Fsr4ModelMode]::CybomanExact; ExpectLite = $false; ExpectCybo = $true  },
         @{ Name = "P2+P3+P4 (FSR 4.1.2 Lite)"; Arch = "rx6000"; Mode = [NovaFSR.Fsr4ModelMode]::Lite;         ExpectLite = $true;  ExpectCybo = $false }
     )
 
@@ -86,19 +87,25 @@ try {
         $dllAscii = [System.Text.Encoding]::GetEncoding(28591).GetString($dllBytes)
         $hasOrigR2 = $dllAscii.Contains("`0FSR4-i8-2`0")
         $hasOrigR3 = $dllAscii.Contains("`0FSR4-i8`0")
+        $hasOrigR4 = $dllAscii.Contains("`0FSR4`0")
         $hasCyboR2 = $dllAscii.Contains("`0FSR4-C8-2`0")
         $hasCyboR3 = $dllAscii.Contains("`0FSR4-C8`0")
+        $hasCyboR4 = $dllAscii.Contains("`0FS4C`0")
         if ($c.Name -like "*rx6000*") {
-            if (-not $hasCyboR2 -or $hasOrigR2 -or -not $hasOrigR3 -or $hasCyboR3) {
-                throw "[$($c.Name)] Watermark check failed: origR2=$hasOrigR2 cyboR2=$hasCyboR2 origR3=$hasOrigR3 cyboR3=$hasCyboR3"
+            if (-not $hasCyboR2 -or $hasOrigR2 -or -not $hasOrigR3 -or $hasCyboR3 -or -not $hasOrigR4 -or $hasCyboR4) {
+                throw "[$($c.Name)] Watermark check failed: origR2=$hasOrigR2 cyboR2=$hasCyboR2 origR3=$hasOrigR3 cyboR3=$hasCyboR3 origR4=$hasOrigR4 cyboR4=$hasCyboR4"
             }
         } elseif ($c.Name -like "*rx7000*") {
-            if (-not $hasCyboR3 -or $hasOrigR3 -or -not $hasOrigR2 -or $hasCyboR2) {
-                throw "[$($c.Name)] Watermark check failed: origR2=$hasOrigR2 cyboR2=$hasCyboR2 origR3=$hasOrigR3 cyboR3=$hasCyboR3"
+            if (-not $hasCyboR3 -or $hasOrigR3 -or -not $hasOrigR2 -or $hasCyboR2 -or -not $hasOrigR4 -or $hasCyboR4) {
+                throw "[$($c.Name)] Watermark check failed: origR2=$hasOrigR2 cyboR2=$hasCyboR2 origR3=$hasOrigR3 cyboR3=$hasCyboR3 origR4=$hasOrigR4 cyboR4=$hasCyboR4"
+            }
+        } elseif ($c.Name -like "*rx9000*") {
+            if (-not $hasCyboR4 -or $hasOrigR4 -or -not $hasOrigR2 -or $hasCyboR2 -or -not $hasOrigR3 -or $hasCyboR3) {
+                throw "[$($c.Name)] Watermark check failed: origR2=$hasOrigR2 cyboR2=$hasCyboR2 origR3=$hasOrigR3 cyboR3=$hasCyboR3 origR4=$hasOrigR4 cyboR4=$hasCyboR4"
             }
         } else {
-            if (-not $hasOrigR2 -or -not $hasOrigR3 -or $hasCyboR2 -or $hasCyboR3) {
-                throw "[$($c.Name)] Watermark check failed: origR2=$hasOrigR2 cyboR2=$hasCyboR2 origR3=$hasOrigR3 cyboR3=$hasCyboR3"
+            if (-not $hasOrigR2 -or -not $hasOrigR3 -or -not $hasOrigR4 -or $hasCyboR2 -or $hasCyboR3 -or $hasCyboR4) {
+                throw "[$($c.Name)] Watermark check failed: origR2=$hasOrigR2 cyboR2=$hasCyboR2 origR3=$hasOrigR3 cyboR3=$hasCyboR3 origR4=$hasOrigR4 cyboR4=$hasCyboR4"
             }
         }
 

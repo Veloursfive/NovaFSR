@@ -209,6 +209,81 @@ namespace NovaFSR
             }
         }
 
+        public static OperationResult DownloadMissingPak(UpdateCheckResult info, Action<int> onProgress)
+        {
+            string downloadUrl = (info != null && !string.IsNullOrWhiteSpace(info.DownloadUrl)) ? info.DownloadUrl : "";
+            string assetName = (info != null && !string.IsNullOrWhiteSpace(info.AssetName)) ? info.AssetName : "";
+
+            bool isZip = downloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                || assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+
+            if (string.IsNullOrWhiteSpace(downloadUrl) || !isZip)
+            {
+                var latest = CheckForUpdates();
+                if (!latest.Success)
+                    return OperationResult.Fail("获取最新 Release 失败：" + latest.ErrorMessage);
+                downloadUrl = latest.DownloadUrl ?? "";
+                assetName = latest.AssetName ?? "";
+                isZip = downloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                    || assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (string.IsNullOrWhiteSpace(downloadUrl) || !isZip)
+                return OperationResult.Fail("最新 Release 未提供 .zip 安装包，无法自动补全 cyboman_exact.pak，请前往 Releases 页面手动下载。");
+
+            string stageDir = Path.Combine(Path.GetTempPath(), "NovaFSR_Pak_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(stageDir);
+
+            try
+            {
+                string zipFileName = string.IsNullOrWhiteSpace(assetName) ? "release.zip" : Path.GetFileName(assetName);
+                string downloadPath = Path.Combine(stageDir, zipFileName);
+                DownloadFileWithProgress(downloadUrl, downloadPath, onProgress);
+
+                string extractDir = Path.Combine(stageDir, "extracted");
+                ZipFile.ExtractToDirectory(downloadPath, extractDir);
+
+                var paks = Directory.GetFiles(extractDir, "cyboman_exact.pak", SearchOption.AllDirectories);
+                if (paks.Length == 0)
+                    return OperationResult.Fail("Release 压缩包中未找到 cyboman_exact.pak。");
+
+                string foundPak = paks[0];
+                bool validManifest = false;
+                try
+                {
+                    using (var z = ZipFile.OpenRead(foundPak))
+                    {
+                        validManifest = z.GetEntry("manifest.json") != null;
+                    }
+                }
+                catch
+                {
+                    validManifest = false;
+                }
+
+                if (!validManifest)
+                    return OperationResult.Fail("下载的 cyboman_exact.pak 校验失败（非有效 ZIP 或缺少 manifest.json）。");
+
+                string dstPak = DriverEngine.CybomanExactPakPath;
+                string dstDir = Path.GetDirectoryName(dstPak);
+                if (!string.IsNullOrEmpty(dstDir) && !Directory.Exists(dstDir))
+                    Directory.CreateDirectory(dstDir);
+
+                File.Copy(foundPak, dstPak, true);
+                DriverEngine.AppendLog("guard.log", "Downloaded missing cyboman_exact.pak to " + dstPak);
+                return OperationResult.Ok("已成功下载并补全 cyboman_exact.pak 加速差量包。");
+            }
+            catch (Exception ex)
+            {
+                DriverEngine.AppendLog("guard.log", "DownloadMissingPak failed: " + ex.Message);
+                return OperationResult.Fail("补全 cyboman_exact.pak 失败：" + ex.Message);
+            }
+            finally
+            {
+                try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, true); } catch { }
+            }
+        }
+
         private static void DownloadFileWithProgress(string url, string dstPath, Action<int> onProgress)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);

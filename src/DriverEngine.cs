@@ -250,7 +250,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.4.0";
+        public const string AppVersion = "1.4.1";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -1553,6 +1553,11 @@ namespace NovaFSR
                 origText = "FSR4-i8\0";
                 replText = "FSR4-C8\0";
             }
+            else if (string.Equals(targetArch, "rx9000", StringComparison.OrdinalIgnoreCase))
+            {
+                origText = "FSR4\0";
+                replText = "FS4C\0";
+            }
             if (origText == null || origText.Length != replText.Length) return false;
 
             byte[] origPat = Encoding.ASCII.GetBytes(origText);
@@ -1599,8 +1604,8 @@ namespace NovaFSR
             if (dev.StartsWith("DEV_75", StringComparison.OrdinalIgnoreCase))
             {
                 archLabel = "RX 9000 (RDNA 4 / FP8)";
-                skipReason = "RX 9000 (RDNA 4) 原生运行 FP8 模型，无需且不适用 INT8 加速补丁";
-                return "";
+                skipReason = "";
+                return "rx9000";
             }
             if (Rx7000DevIds.Contains(dev))
             {
@@ -1624,8 +1629,8 @@ namespace NovaFSR
             if (Regex.IsMatch(name, @"RX\s*9\d{3}", RegexOptions.IgnoreCase))
             {
                 archLabel = "RX 9000 (RDNA 4 / FP8)";
-                skipReason = "RX 9000 (RDNA 4) 原生运行 FP8 模型，无需且不适用 INT8 加速补丁";
-                return "";
+                skipReason = "";
+                return "rx9000";
             }
             if (Regex.IsMatch(name, @"RX\s*7\d{3}", RegexOptions.IgnoreCase))
             {
@@ -1639,7 +1644,7 @@ namespace NovaFSR
             }
 
             archLabel = "未识别独显";
-            skipReason = "当前显卡架构暂不支持 Cyboman Exact 加速包（仅支持 RX 6000 / RX 7000 独显）";
+            skipReason = "当前显卡架构暂不支持 Cyboman Exact 加速包（仅支持 RX 6000 / RX 7000 / RX 9000 独显）";
             return "";
         }
 
@@ -1803,7 +1808,7 @@ namespace NovaFSR
                 PakPath = pakPath,
                 PakPresent = File.Exists(pakPath),
                 TargetArch = targetArch ?? "",
-                TargetArchLabel = targetArch == "rx6000" ? "RX 6000 (RDNA 2 / SM 6.4)" : (targetArch == "rx7000" ? "RX 7000 (RDNA 3 / SM 6.6)" : ""),
+                TargetArchLabel = targetArch == "rx6000" ? "RX 6000 (RDNA 2 / SM 6.4)" : (targetArch == "rx7000" ? "RX 7000 (RDNA 3 / SM 6.6)" : (targetArch == "rx9000" ? "RX 9000 (RDNA 4 / FP8)" : "")),
                 Available = false,
                 AlreadyPatched = false,
                 StatusSummary = "未检测到 cyboman_exact.pak 差量包"
@@ -1871,7 +1876,7 @@ namespace NovaFSR
                 }
                 site.StatusSummary = !string.IsNullOrEmpty(skipReason)
                     ? skipReason
-                    : "当前显卡架构暂不支持 Cyboman Exact 加速包（仅支持 RX 6000 / RX 7000 独显）";
+                    : "当前显卡架构暂不支持 Cyboman Exact 加速包（仅支持 RX 6000 / RX 7000 / RX 9000 独显）";
                 return site;
             }
 
@@ -3464,7 +3469,7 @@ namespace NovaFSR
 
                 AppendLog("guard.log", "Fsr4Watermark=" + enable);
                 return OperationResult.Ok(enable
-                    ? "已开启 FSR 4 超分水印（MLSR-WATERMARK=1）。完全不修改游戏文件；请重启游戏启动器与游戏，开启 FSR 后即可看到当前模型标识（如 FSR4 / FSR4-i8-2 / FSR4-C8-2 / FSR4-C8 / FSR4L-i8）。"
+                    ? "已开启 FSR 4 超分水印（MLSR-WATERMARK=1）。完全不修改游戏文件；请重启游戏启动器与游戏，开启 FSR 后即可看到当前模型标识（如 FSR4 / FS4C / FSR4-i8-2 / FSR4-C8-2 / FSR4-C8 / FSR4L-i8）。"
                     : "已关闭 FSR 4 超分水印（已彻底移除 MLSR-WATERMARK）。重启游戏后水印消失。");
             }
             catch (Exception ex)

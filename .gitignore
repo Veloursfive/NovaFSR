@@ -18,3 +18,7 @@ desktop.ini
 .vs/
 .vscode/
 *.user
+
+# Python cache
+__pycache__/
+*.pyc

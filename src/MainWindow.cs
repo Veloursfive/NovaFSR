@@ -535,7 +535,7 @@ namespace NovaFSR
             var modelSp = new StackPanel();
             modelSp.Children.Add(new TextBlock
             {
-                Text = "FSR 4.1.2 升频模型模式（三选一）",
+                Text = "FSR 4.1.2 升频模型（需驱动 26.10.1 及以上）",
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = _textSecondary,
@@ -543,18 +543,18 @@ namespace NovaFSR
             });
 
             Fsr4ModelMode initMode = _settings.GetEffectiveModelMode();
-            _rbModelDefault = CreateSteamRadio("标准 FSR 4.1.2 完整模型", "Fsr4ModelGroup", initMode == Fsr4ModelMode.Default);
-            _rbModelDefault.ToolTip = "保持 AMD 官方驱动内置的完整版 FSR 4.1.2 模型与原始着色器。";
+            _rbModelDefault = CreateSteamRadio("标准 FSR 4.1.2（原版）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.Default);
+            _rbModelDefault.ToolTip = "保持 AMD 官方驱动内置的完整版 FSR 4.1.2 原版模型（需驱动 26.10.1 及以上）。";
             _rbModelDefault.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.Default);
 
-            _rbModelCybomanExact = CreateSteamRadio("Cyboman Exact 加速（推荐 · 原版画质 + 降耗）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.CybomanExact);
+            _rbModelCybomanExact = CreateSteamRadio("Cyboman Exact（全系无损画质提帧 · 推荐）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.CybomanExact);
             _rbModelCybomanExact.Margin = new Thickness(0, 4, 0, 0);
-            _rbModelCybomanExact.ToolTip = "通过驱动内 DXIL 着色器优化降低完整版 FSR 4.1.2 升频耗时，保持与 AMD 官方逐字节一致画质（仅 RX 6000 / RX 7000 独显；开启水印后显示 FSR4-C8-2 / FSR4-C8）。";
+            _rbModelCybomanExact.ToolTip = "全系独显（RX 6000 / 7000 / 9000）无损画质提帧，与 AMD 官方画质逐字节一致；水印 FSR4-C8-2 / FSR4-C8 / FS4C。";
             _rbModelCybomanExact.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.CybomanExact);
 
-            _rbModelLite = CreateSteamRadio("FSR 4.1.2 Lite 高性能模型（极限提帧）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.Lite);
+            _rbModelLite = CreateSteamRadio("FSR 4.1.2 Lite（仅 RX 6000 / 7000 有效 · 极限提帧）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.Lite);
             _rbModelLite.Margin = new Thickness(0, 4, 0, 0);
-            _rbModelLite.ToolTip = "强制切换为轻量版 FSR 4.1.2 Lite (FSR4L-i8)，适用于 RX 6000 / RX 7000 与核显；RX 9000（RDNA 4）原生跑 FP8 矩阵模型，切换 INT8 Lite 无帧数提升且画面变糊，不建议开启。";
+            _rbModelLite.ToolTip = "仅对 RX 6000 / 7000（及部分核显）有效（水印 FSR4L-i8）；RX 9000 原生 FP8 更快更清晰，切 Lite 会变糊且无提帧。";
             _rbModelLite.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.Lite);
 
             _txtModelHint = new TextBlock
@@ -622,7 +622,7 @@ namespace NovaFSR
             // FSR 4 Upscaler Watermark row (MLSR-WATERMARK env var, zero game file modification)
             var wmBox = CreateInnerRow();
             wmBox.Margin = new Thickness(0, 8, 0, 0);
-            wmBox.ToolTip = "通过 AMD 驱动内置环境变量 MLSR-WATERMARK 在游戏画面显示当前超分模型（如 FSR4 / FSR4-i8-2 / FSR4-C8-2 / FSR4-C8 / FSR4L-i8），不修改游戏文件，重启游戏后生效。";
+            wmBox.ToolTip = "通过 AMD 驱动内置环境变量 MLSR-WATERMARK 在游戏画面显示当前超分模型（如 FSR4 / FS4C / FSR4-i8-2 / FSR4-C8-2 / FSR4-C8 / FSR4L-i8），不修改游戏文件，重启游戏后生效。";
             var wmGrid = new Grid();
             wmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             wmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -645,7 +645,7 @@ namespace NovaFSR
 
             sp.Children.Add(new TextBlock
             {
-                Text = "建议：游玩前在游戏内重编一次着色器，并关闭 Adrenalin 悬浮窗 / AFMF / Radeon Boost。",
+                Text = "要求：AMD Adrenalin 26.10.1 及以上驱动；游玩前建议重编着色器，并关闭悬浮窗 / AFMF / Boost。",
                 FontSize = 11.5,
                 Foreground = _textMuted,
                 TextWrapping = TextWrapping.Wrap,
@@ -1793,6 +1793,31 @@ namespace NovaFSR
 
                 if (!info.HasUpdate)
                 {
+                    if (!File.Exists(DriverEngine.CybomanExactPakPath))
+                    {
+                        var dl = MessageBox.Show(this,
+                            "当前已是最新版本（v" + DriverEngine.AppVersion + "），但程序目录缺少 cyboman_exact.pak 加速差量包，是否立即自动从 GitHub Release 下载补全？",
+                            "补全加速差量包 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                        if (dl == MessageBoxResult.Yes)
+                        {
+                            _btnCheckUpdate.Content = "补全中...";
+                            Log("开始从 GitHub Release 自动下载补全 cyboman_exact.pak...");
+                            var pakRes = await Task.Run(() => SelfUpdater.DownloadMissingPak(info, pct =>
+                                Dispatcher.BeginInvoke(new Action(() => _btnCheckUpdate.Content = "补全 " + pct + "%"))));
+                            if (pakRes.Success)
+                            {
+                                Log(pakRes.Message);
+                                await RefreshAllAsync();
+                                MessageBox.Show(this, pakRes.Message, "补全成功 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
+                            }
+                            else
+                            {
+                                Log("补全 cyboman_exact.pak 失败：" + pakRes.Message);
+                                MessageBox.Show(this, pakRes.Message, "补全失败 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
+                            }
+                        }
+                        return;
+                    }
                     MessageBox.Show(this,
                         "当前已是最新版本（v" + DriverEngine.AppVersion + "）。",
                         "检查更新 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -2077,11 +2102,11 @@ namespace NovaFSR
             if (_rbModelLite != null)
             {
                 if (g.Scan != null && (isPatched || isPatchable) && !liteAvail)
-                    _rbModelLite.Content = "FSR 4.1.2 Lite 高性能模型（当前驱动未包含）";
+                    _rbModelLite.Content = "FSR 4.1.2 Lite（当前驱动未包含）";
                 else if (isRx9000)
-                    _rbModelLite.Content = "FSR 4.1.2 Lite 高性能模型（RX 9000 不推荐 · 降回 INT8 无提帧且变糊）";
+                    _rbModelLite.Content = "FSR 4.1.2 Lite（仅 6 / 7000 系有效 · 9000 系不推荐）";
                 else
-                    _rbModelLite.Content = "FSR 4.1.2 Lite 高性能模型（极限提帧）";
+                    _rbModelLite.Content = "FSR 4.1.2 Lite（仅 6 / 7000 系有效 · 极限提帧）";
             }
             if (_rbModelCybomanExact != null)
             {
@@ -2093,8 +2118,8 @@ namespace NovaFSR
                     selectedMode = Fsr4ModelMode.Default;
                 }
                 _rbModelCybomanExact.Content = cyboSelectable
-                    ? "Cyboman Exact 加速（推荐 · 原版画质 + 降耗）"
-                    : "Cyboman Exact 加速（当前显卡或驱动不适用）";
+                    ? "Cyboman Exact（全系无损画质提帧 · 推荐）"
+                    : "Cyboman Exact（全系无损画质提帧 · 当前不可用）";
             }
             if (_txtModelHint != null)
             {
@@ -2105,19 +2130,38 @@ namespace NovaFSR
                     if (selectedMode == Fsr4ModelMode.Lite)
                     {
                         _txtModelHint.Foreground = _amberFg;
-                        _txtModelHint.Text = "注意：RX 9000 原生运行 FP8 硬件矩阵模型，强制切换 INT8 Lite (FSR4L-i8) 会丢失 FP8 加速（无帧数提升且画面变糊），强烈建议使用「标准 FSR 4.1.2 完整模型」。";
+                        _txtModelHint.Text = "RX 9000 原生 FP8 更快更清晰，Lite 仅对 6/7000 系有效，请改选 Exact 或标准版。";
+                    }
+                    else if (selectedMode == Fsr4ModelMode.CybomanExact)
+                    {
+                        _txtModelHint.Text = "RX 9000 全系无损提帧（FP8 · 水印 FS4C），首次启用建议清理着色器缓存。";
+                    }
+                    else if (cybo != null && !cybo.PakPresent)
+                    {
+                        _txtModelHint.Text = "缺少 cyboman_exact.pak（点顶部「检查更新」可一键补全）。";
+                    }
+                    else if (cyboAvail && cybo != null)
+                    {
+                        _txtModelHint.Text = "支持 Exact 无损提帧（RX 9000 · " + cybo.TotalShaders + " 个着色器），推荐切换；勿选 Lite。";
+                    }
+                    else if (cybo != null && !cybo.Available && !cybo.AlreadyPatched)
+                    {
+                        _txtModelHint.Text = "Exact 提示：" + cybo.StatusSummary;
                     }
                     else
                     {
-                        _txtModelHint.Text = "检测到 RX 9000 (RDNA 4)：原生 FP8 硬件矩阵模型已是最优解（水印 FSR4），无需开启 Exact 或 Lite。";
+                        _txtModelHint.Text = "保持原生 FP8 完整模型（水印 FSR4 · 需驱动 26.10.1+）。";
                     }
+                }
+                else if (cybo != null && !cybo.PakPresent && selectedMode != Fsr4ModelMode.Lite)
+                {
+                    _txtModelHint.Text = "缺少 cyboman_exact.pak（点顶部「检查更新」可一键补全）。";
                 }
                 else if (selectedMode == Fsr4ModelMode.CybomanExact && cybo != null)
                 {
-                    string wmTag = string.Equals(cybo.TargetArch, "rx7000", StringComparison.OrdinalIgnoreCase) ? "FSR4-C8" : "FSR4-C8-2";
-                    _txtModelHint.Text = string.Format("本机架构：{0} · {1}。开启水印后显示 {2}；首次启用建议清理一次 AMD 着色器缓存。",
-                        string.IsNullOrEmpty(cybo.TargetArchLabel) ? cybo.TargetArch : cybo.TargetArchLabel,
-                        cybo.StatusSummary, wmTag);
+                    string wmTag = string.Equals(cybo.TargetArch, "rx9000", StringComparison.OrdinalIgnoreCase) ? "FS4C"
+                        : (string.Equals(cybo.TargetArch, "rx7000", StringComparison.OrdinalIgnoreCase) ? "FSR4-C8" : "FSR4-C8-2");
+                    _txtModelHint.Text = "全系无损提帧 · " + cybo.TargetArch.ToUpperInvariant() + "（水印 " + wmTag + "），首次启用建议清理着色器缓存。";
                 }
                 else if (cybo != null && !cybo.Available && !cybo.AlreadyPatched)
                 {
@@ -2125,13 +2169,13 @@ namespace NovaFSR
                 }
                 else if (selectedMode == Fsr4ModelMode.Lite)
                 {
-                    _txtModelHint.Text = "Lite 模式（FSR4L-i8）帧率最高，首次切换建议清理一次 AMD 着色器缓存。";
+                    _txtModelHint.Text = "仅对 6/7000 系有效（水印 FSR4L-i8），帧率最高，首次切换建议清理着色器缓存。";
                 }
                 else
                 {
                     _txtModelHint.Text = cybo != null && cybo.Available
-                        ? string.Format("检测到本机支持 Cyboman Exact（{0} · {1} 个着色器），可获得原版画质下的降耗提速。", cybo.TargetArch.ToUpperInvariant(), cybo.TotalShaders)
-                        : "保持 AMD 官方默认 FSR 4.1.2 完整模型。";
+                        ? "支持 Exact 全系无损提帧（" + cybo.TargetArch.ToUpperInvariant() + " · " + cybo.TotalShaders + " 个着色器），推荐切换。"
+                        : "保持官方原版模型（需驱动 26.10.1 及以上）。";
                 }
             }
 
@@ -2145,17 +2189,33 @@ namespace NovaFSR
             else if (isPatched && liteActive)
                 modelTag = "  ·  模型：4.1.2 Lite (FSR4L-i8)";
             else if (isPatchable && cyboAvail)
-                modelTag = "  ·  支持 Exact / Lite";
+                modelTag = isRx9000 ? "  ·  支持 Exact 无损提帧" : "  ·  支持 Exact / Lite";
             else if (isPatchable && liteAvail)
                 modelTag = "  ·  支持 4.1.2 Lite";
 
-            _gpuMetaLine.Text = string.Format("显卡：{0}  ·  驱动 {1}", g.DisplayName, g.ShownDriverVersion);
+            bool belowMinDriver = IsAdrenalinBelowMin(g.FriendlyDriverVersion);
+            _gpuMetaLine.Text = string.Format("显卡：{0}  ·  驱动 {1}{2}",
+                g.DisplayName, g.ShownDriverVersion, belowMinDriver ? "（驱动偏旧，需 26.10.1+）" : "（要求 26.10.1+）");
             _dllMetaLine.Text = string.Format("组件：amdxcffx64.dll v{0}  ·  签名：{1} ({2}){3}",
                 g.FileVersion, sigValid ? "有效" : "暂失效", signerText, modelTag);
 
             _bootStateCaption.Text = bootTaskArmed
                 ? "重启自愈任务：已挂载（重启自动还原）"
                 : (_chkBootSelfHeal.IsChecked == true ? "重启自愈：启用时自动挂载" : "重启自愈：已关闭");
+        }
+
+        private static bool IsAdrenalinBelowMin(string friendlyVer)
+        {
+            if (string.IsNullOrWhiteSpace(friendlyVer)) return false;
+            string[] parts = friendlyVer.Trim().Split('.');
+            if (parts.Length < 2) return false;
+            int maj, min, pat = 0;
+            if (!int.TryParse(parts[0], out maj) || !int.TryParse(parts[1], out min)) return false;
+            if (parts.Length >= 3) int.TryParse(parts[2], out pat);
+            if (maj < 20 || maj > 29) return false;
+            if (maj != 26) return maj < 26;
+            if (min != 10) return min < 10;
+            return pat < 1;
         }
 
         private void SetHeroStatus(string pillText, SolidColorBrush pillBg, SolidColorBrush pillFg, string headline)

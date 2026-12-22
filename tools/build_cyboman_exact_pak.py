@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
 Build `cyboman_exact.pak` (Deflate ZIP) for NovaFSR P5 (Cyboman FSR 4.1.2 Exact).
-Rewrites AMD driver `amdxcffx64.dll` (2.4.0.4541) INT8 FSR 4.1.2 shaders for:
-  - rx6000 (FSR4-i8-2, SM 6.4, RDNA 2)
-  - rx7000 (FSR4-i8,   SM 6.6, RDNA 3)
-Strictly excludes FP8 (RDNA 4), Lite (FSR4L-i8), and debug visualization shaders.
+Rewrites AMD driver `amdxcffx64.dll` (2.4.0.4541) FSR 4.1.2 shaders for:
+  - rx6000 (FSR4-i8-2, SM 6.4, RDNA 2 INT8)
+  - rx7000 (FSR4-i8,   SM 6.6, RDNA 3 INT8)
+  - rx9000 (FSR4,      SM 6.4, RDNA 4 FP8 Exact — Cyboman PR #57 load reorder)
+Strictly excludes Lite (FSR4L-i8) and debug visualization shaders.
 Every output DXIL container is assembled and validated via Microsoft DXC (S_OK + signed).
 """
 import concurrent.futures
@@ -29,14 +30,27 @@ DXC_DIR = os.path.join(ROOT, "vendor", "dxc", "bin", "x64")
 DXC_EXE = os.path.join(DXC_DIR, "dxc.exe")
 REF_DXIL = os.path.join(ROOT, "vendor", "cyboman-2026-11-22", "ref", "dxil")
 PATCHED_DXIL = os.path.join(ROOT, "tools", "dxil_patches")
+RDNA4_PATCHES = os.path.join(ROOT, "tools", "rdna4_patches")
 OUT_PAK = os.path.join(ROOT, "cyboman_exact.pak")
 PY = sys.executable
 
 EXACT_NAME_RE = re.compile(rb"fsr4_model_v07_fp8_no_scale_(postpass|prepass|pass[0-9]+)\x00")
 DOT4_RE = re.compile(r"call i32 @dx\.op\.dot4AddPacked\.i32\(i32 \d+, i32 ([^,]+), i32 ([^,]+), i32 ([^)]+)\)")
 
-# Verified .data RVA boundary separating FSR4L-i8 (Lite, < 0x4FF5000) from FSR4-i8-2 (RX 6000 Full, >= 0x4FF5000)
+# Verified .data RVA boundary separating FP8/FSR4L-i8 (< 0x4FF5000) from FSR4-i8-2 (RX 6000 Full, >= 0x4FF5000)
 RX6000_DATA_RVA_MIN = 0x4FF5000
+
+# Cyboman PR #57 default exact FP8 load-reorder pipeline (PREPASS_HOIST=0 for cross-driver exactness)
+RDNA4_STEPS = {
+    "pass9": [("groupmove.py", "4")],
+    "pass11": [("groupmove.py", "4")],
+    "pass4": [("dedupg.py", None), ("groupmove.py", "2")],
+    "pass5": [("dedupg.py", None), ("groupmove.py", "2")],
+    "pass10": [("dedupg.py", None), ("groupmove.py", "2")],
+    "pass6": [("m2r.py", None), ("dedupg.py", None), ("groupmove.py", "4")],
+    "postpass": [("taphoist.py", None), ("unname.py", None), ("groupmove_postpass.py", "4")],
+    "prepass": [("dedupe.py", None)],
+}
 
 
 def script_path(name: str) -> str:
@@ -128,6 +142,65 @@ def dump_and_rewrite(job):
         return (arch, pass_name, orig_hash, len(blob), None, [], f"dumpbin failed: {proc.stderr[:120]}")
 
     ll = proc.stdout
+    if arch == "rx9000":
+        if "@dx.op.atomicCompareExchange" not in ll or "rw_debug_visualization" in ll:
+            return (arch, pass_name, orig_hash, len(blob), None, [], "SKIP_FILTER")
+        pcur = os.path.join(tmpdir, f"{arch}_{orig_hash}.0.ll")
+        with open(pcur, "w", encoding="utf-8") as f:
+            f.write(ll)
+        utf8_env = dict(os.environ, PYTHONUTF8="1")
+        steps = []
+        changed = False
+        temp_files = [pcur]
+        try:
+            for k, (tool, arg) in enumerate(RDNA4_STEPS[pass_name], 1):
+                pnxt = os.path.join(tmpdir, f"{arch}_{orig_hash}.{k}.ll")
+                temp_files.append(pnxt)
+                cmd = [PY, "-I", os.path.join(RDNA4_PATCHES, tool), pcur, pnxt]
+                if arg is not None:
+                    cmd.append(arg)
+                pr = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=utf8_env,
+                )
+                if pr.returncode != 0:
+                    err_msg = (pr.stderr or pr.stdout or "").strip()[:160]
+                    return (arch, pass_name, orig_hash, len(blob), None, steps, f"{tool} failed: {err_msg}")
+                out_line = (pr.stdout or "").strip()
+                steps.append(tool.replace(".py", "") + (f":{arg}" if arg else ""))
+                if tool == "dedupe.py":
+                    pairs = re.findall(r"\((\d+),\s*(\d+)\)", out_line)
+                    if sum(int(b) for _, b in pairs) > 0:
+                        changed = True
+                elif tool in ("groupmove.py", "groupmove_postpass.py"):
+                    if "groups moved:" in out_line and not out_line.endswith(" 0"):
+                        changed = True
+                elif tool == "dedupg.py":
+                    if "removed " in out_line and not out_line.endswith("removed 0"):
+                        changed = True
+                elif tool == "m2r.py":
+                    if "forwarded " in out_line and "forwarded 0 " not in out_line:
+                        changed = True
+                elif tool == "taphoist.py":
+                    if "taps," in out_line and " 0 taps," not in out_line:
+                        changed = True
+                pcur = pnxt
+            if not changed:
+                return (arch, pass_name, orig_hash, len(blob), None, steps, "SKIP_UNCHANGED")
+            with open(pcur, "r", encoding="utf-8") as f:
+                out_ll = f.read()
+        finally:
+            for tf in temp_files:
+                try:
+                    os.remove(tf)
+                except OSError:
+                    pass
+        return (arch, pass_name, orig_hash, len(blob), out_ll, steps, None)
+
     if "dot4AddPacked" not in ll or "rw_debug_visualization" in ll:
         return (arch, pass_name, orig_hash, len(blob), None, [], "SKIP_FILTER")
 
@@ -242,7 +315,7 @@ def main():
     data_sec = next(s for s in sections if s[0] == ".data")
     dlo, dhi = data_sec[3], data_sec[3] + data_sec[4]
 
-    # Collect unique candidate shaders for rx6000 and rx7000
+    # Collect unique candidate shaders for rx6000, rx7000, and rx9000
     jobs_map = {}  # (arch, orig_hash) -> (arch, pass_name, orig_hash, blob)
     ref_counts = Counter()
 
@@ -260,16 +333,21 @@ def main():
         if not m:
             continue
         pass_name = m.group(1).decode()
-        if pass_name == "prepass":
-            continue
         sm = parse_sm(blob)
         data_rva = data_sec[1] + (off - dlo)
         h = blob[4:20].hex()
 
-        if sm == "6.6":
+        if pass_name == "prepass":
+            if sm == "6.4" and data_rva < RX6000_DATA_RVA_MIN:
+                arch = "rx9000"
+            else:
+                continue
+        elif sm == "6.6":
             arch = "rx7000"
         elif sm == "6.4" and data_rva >= RX6000_DATA_RVA_MIN:
             arch = "rx6000"
+        elif sm == "6.4" and data_rva < RX6000_DATA_RVA_MIN and pass_name in RDNA4_STEPS:
+            arch = "rx9000"
         else:
             continue
 
@@ -277,7 +355,11 @@ def main():
         if (arch, h) not in jobs_map:
             jobs_map[(arch, h)] = (arch, pass_name, h, blob)
 
-    print(f"Candidate non-prepass shaders: rx6000={sum(1 for k in jobs_map if k[0]=='rx6000')}, rx7000={sum(1 for k in jobs_map if k[0]=='rx7000')}")
+    print(
+        f"Candidate shaders: rx6000={sum(1 for k in jobs_map if k[0]=='rx6000')}, "
+        f"rx7000={sum(1 for k in jobs_map if k[0]=='rx7000')}, "
+        f"rx9000={sum(1 for k in jobs_map if k[0]=='rx9000')}"
+    )
 
     rewritten_ll = []
     skipped = Counter()
@@ -321,6 +403,15 @@ def main():
             "rx7000": {
                 "arch_name": "Radeon RX 7000 (RDNA 3 / FSR4-i8)",
                 "shader_model": "6.6",
+                "shader_count": 0,
+                "data_ref_count": 0,
+                "in_place_count": 0,
+                "section_append_count": 0,
+                "entries": [],
+            },
+            "rx9000": {
+                "arch_name": "Radeon RX 9000 (RDNA 4 / FP8 Exact)",
+                "shader_model": "6.4",
                 "shader_count": 0,
                 "data_ref_count": 0,
                 "in_place_count": 0,
@@ -372,7 +463,7 @@ def main():
     pak_sha256 = hashlib.sha256(open(out_pak, "rb").read()).hexdigest().upper()
     print(f"\n=== BUILT {out_pak} ===")
     print(f"Pak size: {pak_size:,} bytes ({pak_size / 1024 / 1024:.2f} MB) | SHA256: {pak_sha256}")
-    for arch in ("rx6000", "rx7000"):
+    for arch in ("rx6000", "rx7000", "rx9000"):
         t = manifest["targets"][arch]
         print(
             f"  [{arch}] shaders={t['shader_count']} (data_refs={t['data_ref_count']}) "

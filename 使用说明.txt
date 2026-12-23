@@ -1,6 +1,11 @@
-﻿NovaFSR v1.4.1（FSR 4 驱动兼容 + Cyboman Exact 加速 + 4.1.2 Lite + 超分水印 + 三角洲防闪退）
+﻿NovaFSR v1.4.2（FSR 4 驱动兼容 + Cyboman Exact 加速 + 4.1.2 Lite + 超分水印 + 三角洲防闪退）
 作者：时一Five
 问题反馈 / 交流 QQ 群：1132943188
+
+【v1.4.2 更新】
+1. 修复改显卡型号后热重载长时间黑屏/卡死问题：改完或还原型号后默认推荐重启电脑生效，如实提示热重载黑屏风险（附 Win+Ctrl+Shift+B 提示）；热重载前自动检测 Wallpaper Engine、OBS/直播录屏、Afterburner/RTSS 及游戏/反作弊等高占用 GPU 进程；修复 pnputil 异步读流超时与管道死锁。
+2. 修复改显卡或切换目录/重启后提示缺少 cyboman_exact.pak 的问题：新增 %ProgramData%\NovaFSR\cyboman_exact.pak 持久化缓存与自动回退恢复；补全 RDNA 2 / RDNA 3 细分硬件 ID 并在未命中时回退读取伪装记录原硬件名；诊断报告新增 pak 本地与缓存路径状态。
+3. 升级体验改善：支持 GitHub 在线升级或手动下载运行新版后自动识别并覆盖旧版本目录（完整保留驱动备份并同步 cyboman_exact.pak）；顶部工具栏新增「桌面快捷方式」一键创建/更新功能，升级与覆盖迁移弹窗默认勾选同步创建/更新。
 
 【v1.4.1 更新】
 1. 新增 RX 9000（RDNA 4 / FP8 Exact）支持：Cyboman Exact 现覆盖 RX 6000 / 7000 / 9000 全系无损画质提帧（rx9000 分包 102 个经微软 DXC 校验着色器，保持官方逐字节画质）；FSR 4.1.2 Lite 仅对 RX 6000 / 7000 有效。

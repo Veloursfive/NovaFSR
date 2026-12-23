@@ -1,0 +1,94 @@
+# NovaFSR 用户反馈与待修复问题清单
+
+用于汇总用户反馈的问题、根因定位与待修复项，方便后续集中排期修复。
+
+## 总览
+
+| 编号 | 反馈日期 | 涉及版本 | 模块 | 问题摘要 | 优先级 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| FB-001 | 2026-12-23 | v1.4.1 | 改显卡型号 (`GpuSpoofEngine` / `MainWindow`) | 改显卡后黑屏很久很久 | 高 | 已修复 (v1.4.2) |
+| FB-002 | 2026-12-23 | v1.4.1 | Exact 差量包定位 & 改显卡兼容性 (`DriverEngine` / `MainWindow`) | 先改显卡后提示缺少 cyboman_exact.pak（改之前正常） | 中高 | 已修复 (v1.4.2) |
+| FB-003 | 2026-12-23 | v1.4.1 | 软件升级与桌面快捷方式 (`SelfUpdater` / `MainWindow` / `Program`) | 在线升级或下载新版后自动覆盖旧版本并支持桌面快捷方式 | 中 | 已实现 (v1.4.2) |
+
+---
+
+## [FB-001] 改显卡功能后黑屏很久很久
+
+- **反馈日期**：2026-12-23
+- **涉及版本**：v1.4.1
+- **模块**：改显卡型号（`src/GpuSpoofEngine.cs` / `src/MainWindow.cs`）
+- **状态**：已修复 (v1.4.2)
+- **优先级**：高
+
+### 问题现象
+用户使用「改为 RX 560」并在弹窗选择立即重启显卡驱动后，屏幕黑屏极长时间（甚至疑死机/无法恢复）。
+
+### 根因定位
+1. **内核级 PnP 卸载→重载整张独显**：`src/GpuSpoofEngine.cs`（`RestartGpuDriver`，L649-L684）调用 `pnputil.exe /restart-device`，等价于在设备管理器里对主显卡执行「禁用 → 启用」，会走完卸载 `amdkmdag`、重新初始化 PCIe 设备与重建 WDDM/DWM 的完整流程，并非轻量显示重置。本机干净桌面 `guard.log` 实测单次耗时亦曾达 14 秒（`17:50:31` → `17:50:45`），远超 `src/MainWindow.cs`（L1680）弹窗提示的「闪黑 1~3 秒」。
+2. **后台 GPU 句柄占用拖慢/阻塞卸载重建**：AMD Adrenalin 录制与 Overlay（`RadeonSoftware.exe`、即时重放、`AMD External Events Utility`）、Wallpaper Engine（动态壁纸）、OBS/录屏直播、Chromium 系应用硬件加速（浏览器/QQ/微信）、Afterburner + RTSS、未退出的游戏/反作弊模块以及 NovaFSR 自身 WPF 硬件加速窗口，都会在 PnP 停用/重建阶段拉长等待时间；若开启了「放宽驱动超时至 8s」（`TdrDelay=8`），触发 TDR 后等待时间会进一步放大。
+3. **显示链路与多屏/双卡兼容性问题**：AMD `amdkmdag` 在高刷 + DP DSC / HDR / FreeSync、多屏异刷或核显+独显混合输出环境下，PnP 热重载需要重新执行链路训练、EDID 读取、HDCP/HDR/DSC 协商与 DWM 接管，极易长时间黑屏或无信号卡死。
+4. **代码缺陷（超时失效 + 死锁隐患 + 交互误导）**：
+   - `src/GpuSpoofEngine.cs`（L667-L671）中 `p.StandardOutput.ReadToEnd()` 与 `p.StandardError.ReadToEnd()` 写在 `p.WaitForExit(15000)` 之前，`ReadToEnd()` 会一直阻塞到进程退出，导致 15 秒超时完全失效，且双流同步读取存在输出缓冲区写满死锁的风险。
+   - `src/MainWindow.cs`（L1679-L1685）默认引导用户执行热重载，且文案将黑屏时长低估为「1~3 秒」。
+
+### 临时应对方案（客服回复口径）
+- 改完显卡型号后，弹窗询问「是否现在立即重启显卡驱动」时**直接点「否」**，随后手动重启电脑生效（最稳妥）。
+- 若确需热重载，请先退出游戏、动态壁纸、OBS/录屏、监控叠加层及浏览器等程序。
+- 若已出现长时间黑屏无反应，可尝试按 `Win + Ctrl + Shift + B` 唤醒显示输出。
+
+### 修复方案（已完成）
+- [x] 修复 `GpuSpoofEngine.RestartGpuDriver` 与 `DriverEngine.RunProcess`：改用异步读流（`BeginOutputReadLine` / `BeginErrorReadLine`）并配合 `WaitForExit(20000)` / `WaitForExit(15000)`，超时时取消异步读并终止进程，彻底消除管道死锁与超时失效。
+- [x] 调整 `MainWindow.cs` 生效交互：改完/还原型号后弹出深色弹窗 `ShowGpuSpoofEffectModal`，默认推荐「稍后手动重启（推荐）」与「立即重启电脑」，将热重载降级为次选项并如实标注可能黑屏 10~30 秒+及多屏/HDR/动态壁纸风险（附 `Win+Ctrl+Shift+B` 提示）。
+- [x] 新增 `GpuSpoofEngine.DetectActiveGpuHeavyProcesses()`：热重载/生效前自动检测 Wallpaper Engine、OBS/直播录屏、Afterburner/RTSS 及游戏/反作弊等高占用 GPU 进程并在弹窗中警示。
+
+---
+
+## [FB-002] 先改显卡型号后提示缺少 cyboman_exact.pak（改之前正常）
+
+- **反馈日期**：2026-12-23
+- **涉及版本**：v1.4.1
+- **模块**：Exact 差量包定位 & 改显卡兼容性（`src/DriverEngine.cs` / `src/MainWindow.cs` / `src/SelfUpdater.cs`）
+- **状态**：已修复 (v1.4.2)
+- **优先级**：中高
+
+### 问题现象
+用户反馈（RX 7900 XTX / 驱动 26.12.1 / NovaFSR v1.4.1）改显卡型号前 Exact 正常可用（显示 `全系无损提帧·RX7000 (水印 FSR4-C8)`）；先改显卡型号之后，Exact 变为不可用并提示 `缺少 cyboman_exact.pak（点顶部「检查更新」可一键补全）。`。
+
+### 根因定位
+1. **代码核实（改显卡逻辑本身不会删 `.pak`）**：全库排查 `GpuSpoofEngine.cs` 与所有文件删除/移动调用，改显卡操作完全不触碰 `cyboman_exact.pak`。UI 弹出 `缺少 cyboman_exact.pak（点顶部「检查更新」可一键补全）。`（`src/MainWindow.cs` L2139 / L2156）的唯一条件是 `cybo != null && !cybo.PakPresent`，而 `PakPresent` 仅由 `src/DriverEngine.cs` L1809 的 `File.Exists(Path.Combine(BaseDir, "cyboman_exact.pak"))` 决定——说明图 2 截屏时当前运行的 `NovaFSR.exe` 同级目录下确实不存在该 `.pak` 文件。
+2. **核心产品短板：`cyboman_exact.pak` 未持久化到 `C:\ProgramData\NovaFSR\`**：当前 `backups / state / logs` 均已持久化到 `PersistentDataDir`（`src/DriverEngine.cs` L294-L307），但 `CybomanExactPakPath`（L280-L283）只认 `BaseDir` 同级目录。用户若把 `NovaFSR.exe` 单独拷/拖到桌面、或机内有多份 exe 副本，改显卡重启电脑/重新打开时点开了不含 `.pak` 的副本，就会表现为“状态/备份全在，唯独改完显卡后突然报缺 `.pak`”。
+3. **潜在诱因（非标准压缩包临时目录被清理 / 杀软隔离）**：若用户从压缩包直接双击运行且压缩软件临时目录绕过了 `IsRunningFromTempArchive()`（`src/DriverEngine.cs` L700-L721），关掉压缩包窗口后未锁定的 `cyboman_exact.pak` 会被清理（运行中的 `NovaFSR.exe` 因文件锁未被删），刷新即报缺包；或安全软件隔离了 `.pak`。
+4. **诊断信息缺失**：`src/DriverEngine.cs` L3613 仅打印 `Pak=False` 未打印实际 `ExePath` 与 `CybomanExactPakPath`，不便用户和开发者一眼定位多副本问题。
+5. **顺带发现的「先改显卡再开 Exact」关联隐患**：对未收录在 `Rx6000DevIds` / `Rx7000DevIds`（`src/DriverEngine.cs` L1512-L1522）的细分 PCI `DEV_ID` 显卡（注：图 1 的 RX 7900 XTX `DEV_744C` 已在列表内，不属此项），改名为 RX 560 后 `DetectCybomanTargetArch` 的 `DisplayName` 正则兜底会失效，且尚未回退读取 `GpuSpoofRecord.OriginalInfName`。
+
+### 临时应对方案（客服回复口径）
+- 检查当前打开的 `NovaFSR.exe` 所在文件夹内是否有 `cyboman_exact.pak`（确认不是把 `NovaFSR.exe` 单独拷到了桌面，或重启后点开了另一份旧副本，也不要在压缩包里直接双击运行）。
+- 或直接点击右上角「检查更新」一键自动补全 `cyboman_exact.pak`；若仍异常，点「复制诊断信息」发群核对。
+
+### 修复方案（已完成）
+- [x] `cyboman_exact.pak` 持久化缓存与多路径回退：新增 `LocalCybomanExactPakPath`、`PersistentCybomanExactPakPath`、`IsValidCybomanPakFile` 与 `SyncCybomanPakCacheIfAvailable()`，有效 `.pak` 自动同步到 `C:\ProgramData\NovaFSR\cyboman_exact.pak`，本地缺失时自动回退读取/恢复缓存；`SelfUpdater.DownloadMissingPak` 同步写入本地与 `ProgramData` 两处。
+- [x] 增强排查可见性：在诊断报告（`DriverEngine.BuildDiagnosticReport`）中新增 `CybomanPakLocal`、`CybomanPakCache` 与 `ResolvedPak` 路径及存在状态输出。
+- [x] 补强 `DetectCybomanTargetArch` 与 `IsRdna4Rx9000Gpu` 改名后识别：补充 RDNA 2 / RDNA 3 细分 `DEV_ID`（RX 6000 增补 10 个，RX 7000 增补 4 个），并在 `DEV_ID` 未命中时回退读取 `GpuSpoofRecord.OriginalInfName` / `OriginalDriverDesc`。
+- [x] `MainWindow.CheckAndShowUpdateAsync` 改为校验 `IsValidCybomanPakFile(DriverEngine.CybomanExactPakPath)`，识别缺失或损坏的 `.pak`。
+
+---
+
+## [FB-003] 软件升级改善（自动覆盖旧版本 + 桌面快捷方式）
+
+- **反馈日期**：2026-12-23
+- **涉及版本**：v1.4.1
+- **模块**：自动更新与安装管理（`src/SelfUpdater.cs` / `src/MainWindow.cs` / `src/Program.cs`）
+- **状态**：已实现 (v1.4.2)
+- **优先级**：中
+
+### 需求内容
+GitHub 在线升级或用户手动下载运行新版 `NovaFSR.exe` 后，自动识别并覆盖旧版本安装目录，同时提供创建/更新桌面快捷方式功能。
+
+### 实现方案（已完成）
+- [x] 同步 `src/Program.cs` 程序集版本为 `1.4.1.0`，并在 `SelfUpdater.IsRemoteNewer` 中标准化 2/3/4 段版本号比较（防止 `1.4.1` 与 `1.4.1.0` 误判升级）。
+- [x] 新增持久化安装记录（`C:\ProgramData\NovaFSR\state\install_info.json`）与 `FindExistingOlderInstallation()`：从历史记录、用户/公共桌面 `NovaFSR.lnk`、开机自愈任务 XML 自动发现旧版本（排除临时目录、桌面根目录与开发源码目录）。
+- [x] 启动检测到旧版本时弹出 `ShowMigrateOldVersionModal`，支持一键将当前新版（含 `rules.json` 与 `cyboman_exact.pak`）覆盖到旧目录、同步持久化缓存并从原目录重启。
+- [x] 在线升级脚本 `BuildUpgradeScript` 增加占用进程清理、`PersistentCybomanExactPakPath` 同步、失败回滚与自动创建/更新桌面快捷方式选项；将 `SaveInstallRecord` 移至 `Process.Start` 之后确保状态准确。
+- [x] 顶部工具栏新增「桌面快捷方式」按钮，升级与覆盖迁移弹窗默认勾选「自动创建/更新桌面快捷方式（NovaFSR）」。
+
+> 已知限制：若旧版 `NovaFSR.exe` 已在托盘/后台运行，手动双击新版会因单实例互斥锁激活旧窗口而退出，需先退出旧版再运行新版触发覆盖迁移弹窗。

@@ -250,7 +250,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.4.1";
+        public const string AppVersion = "1.4.2";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -277,9 +277,118 @@ namespace NovaFSR
             }
         }
 
-        public static string CybomanExactPakPath
+        public static string LocalCybomanExactPakPath
         {
             get { return Path.Combine(BaseDir, "cyboman_exact.pak"); }
+        }
+
+        public static string PersistentCybomanExactPakPath
+        {
+            get { return Path.Combine(PersistentDataDir, "cyboman_exact.pak"); }
+        }
+
+        public static string CybomanExactPakPath
+        {
+            get
+            {
+                string local = LocalCybomanExactPakPath;
+                if (File.Exists(local)) return local;
+                string pers = PersistentCybomanExactPakPath;
+                if (File.Exists(pers)) return pers;
+                return local;
+            }
+        }
+
+        public static bool IsValidCybomanPakFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+            try
+            {
+                using (var z = ZipFile.OpenRead(path))
+                {
+                    return z.GetEntry("manifest.json") != null;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void SyncCybomanPakCacheIfAvailable()
+        {
+            try
+            {
+                string local = LocalCybomanExactPakPath;
+                string pers = PersistentCybomanExactPakPath;
+                if (string.Equals(Path.GetFullPath(local), Path.GetFullPath(pers), StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                bool localValid = IsValidCybomanPakFile(local);
+                if (localValid)
+                {
+                    var localFi = new FileInfo(local);
+                    bool needSync = !File.Exists(pers);
+                    if (!needSync)
+                    {
+                        var persFi = new FileInfo(pers);
+                        if (persFi.Length != localFi.Length ||
+                            Math.Abs((localFi.LastWriteTimeUtc - persFi.LastWriteTimeUtc).TotalSeconds) > 2.0)
+                        {
+                            needSync = true;
+                        }
+                    }
+
+                    if (needSync)
+                    {
+                        Directory.CreateDirectory(PersistentDataDir);
+                        string tmp = pers + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
+                        try
+                        {
+                            File.Copy(local, tmp, true);
+                            try { File.SetLastWriteTimeUtc(tmp, localFi.LastWriteTimeUtc); } catch { }
+                            if (File.Exists(pers)) File.Replace(tmp, pers, null);
+                            else File.Move(tmp, pers);
+                        }
+                        catch
+                        {
+                            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                            throw;
+                        }
+                    }
+                    return;
+                }
+
+                // Local missing (or invalid): restore best-effort from valid persistent cache
+                if (!File.Exists(local) && IsValidCybomanPakFile(pers))
+                {
+                    try
+                    {
+                        var persFi = new FileInfo(pers);
+                        string localDir = Path.GetDirectoryName(local);
+                        if (!string.IsNullOrEmpty(localDir))
+                        {
+                            string tmp = local + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
+                            try
+                            {
+                                File.Copy(pers, tmp, true);
+                                try { File.SetLastWriteTimeUtc(tmp, persFi.LastWriteTimeUtc); } catch { }
+                                if (!File.Exists(local)) File.Move(tmp, local);
+                                else File.Delete(tmp);
+                            }
+                            catch
+                            {
+                                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("guard.log", "SyncCybomanPakCacheIfAvailable warning: " + ex.Message);
+            }
         }
 
         public static string ExePath
@@ -561,6 +670,7 @@ namespace NovaFSR
         // ==================== GPU Discovery (PCI Hardware-First, Registry-Name Spoof Safe) ====================
         public static List<AmdGpuInfo> DiscoverAmdGpus()
         {
+            SyncCybomanPakCacheIfAvailable();
             var list = new List<AmdGpuInfo>();
             string friendlyAdrenalinVer = ReadFriendlyAdrenalinVersion();
             try
@@ -1512,14 +1622,39 @@ namespace NovaFSR
         private static readonly HashSet<string> Rx6000DevIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "DEV_73BF", "DEV_73AF", "DEV_73DF", "DEV_73EF", "DEV_73FF",
-            "DEV_7422", "DEV_743F", "DEV_73E3", "DEV_73AB", "DEV_73AE", "DEV_73B4"
+            "DEV_7422", "DEV_7423", "DEV_7424", "DEV_743F",
+            "DEV_73E0", "DEV_73E1", "DEV_73E3",
+            "DEV_73A1", "DEV_73A3", "DEV_73A5", "DEV_73AB", "DEV_73AE", "DEV_73B4",
+            "DEV_73D2", "DEV_73D5", "DEV_73DB"
         };
 
         private static readonly HashSet<string> Rx7000DevIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "DEV_744C", "DEV_7448", "DEV_744A", "DEV_747E", "DEV_7470",
-            "DEV_7480", "DEV_7483", "DEV_7489"
+            "DEV_744C", "DEV_7448", "DEV_7449", "DEV_744A", "DEV_745E",
+            "DEV_7470", "DEV_7479", "DEV_747E",
+            "DEV_7480", "DEV_7481", "DEV_7483", "DEV_7489"
         };
+
+        private static string ResolveEffectiveGpuNameForArch(AmdGpuInfo gpu)
+        {
+            if (gpu == null) return "";
+            string disp = (gpu.DisplayName ?? "").Trim();
+            try
+            {
+                var rec = GpuSpoofEngine.LoadSpoofRecord();
+                if (rec != null &&
+                    !string.IsNullOrWhiteSpace(gpu.PnpDeviceId) &&
+                    string.Equals(rec.PnpDeviceId, gpu.PnpDeviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(rec.OriginalInfName))
+                        return rec.OriginalInfName.Trim();
+                    if (!string.IsNullOrWhiteSpace(rec.OriginalDriverDesc))
+                        return rec.OriginalDriverDesc.Trim();
+                }
+            }
+            catch { }
+            return disp;
+        }
 
         public static bool IsRdna4Rx9000Gpu(AmdGpuInfo gpu)
         {
@@ -1527,7 +1662,10 @@ namespace NovaFSR
             string dev = (gpu.HardwareDevId ?? "").Trim().ToUpperInvariant();
             if (dev.StartsWith("DEV_75", StringComparison.OrdinalIgnoreCase)) return true;
             string name = (gpu.DisplayName ?? "").Trim();
-            return Regex.IsMatch(name, @"RX\s*9\d{3}", RegexOptions.IgnoreCase);
+            if (Regex.IsMatch(name, @"RX\s*9\d{3}", RegexOptions.IgnoreCase)) return true;
+            string effName = ResolveEffectiveGpuNameForArch(gpu);
+            return !string.Equals(effName, name, StringComparison.Ordinal) &&
+                Regex.IsMatch(effName, @"RX\s*9\d{3}", RegexOptions.IgnoreCase);
         }
 
         private static bool IsAsciiIdentByte(byte b)
@@ -1625,22 +1763,30 @@ namespace NovaFSR
                 return "";
             }
 
-            // Fallback by display name when DEV_ID is unfamiliar
-            if (Regex.IsMatch(name, @"RX\s*9\d{3}", RegexOptions.IgnoreCase))
+            // Fallback by original hardware name / display name when DEV_ID is unfamiliar
+            string origName = ResolveEffectiveGpuNameForArch(gpu);
+            string[] candidateNames = string.Equals(origName, name, StringComparison.Ordinal)
+                ? new[] { name }
+                : new[] { origName, name };
+            foreach (string cname in candidateNames)
             {
-                archLabel = "RX 9000 (RDNA 4 / FP8)";
-                skipReason = "";
-                return "rx9000";
-            }
-            if (Regex.IsMatch(name, @"RX\s*7\d{3}", RegexOptions.IgnoreCase))
-            {
-                archLabel = "RX 7000 (RDNA 3 / SM 6.6)";
-                return "rx7000";
-            }
-            if (Regex.IsMatch(name, @"RX\s*6\d{3}", RegexOptions.IgnoreCase))
-            {
-                archLabel = "RX 6000 (RDNA 2 / SM 6.4)";
-                return "rx6000";
+                if (string.IsNullOrWhiteSpace(cname)) continue;
+                if (Regex.IsMatch(cname, @"RX\s*9\d{3}", RegexOptions.IgnoreCase))
+                {
+                    archLabel = "RX 9000 (RDNA 4 / FP8)";
+                    skipReason = "";
+                    return "rx9000";
+                }
+                if (Regex.IsMatch(cname, @"RX\s*7\d{3}", RegexOptions.IgnoreCase))
+                {
+                    archLabel = "RX 7000 (RDNA 3 / SM 6.6)";
+                    return "rx7000";
+                }
+                if (Regex.IsMatch(cname, @"RX\s*6\d{3}", RegexOptions.IgnoreCase))
+                {
+                    archLabel = "RX 6000 (RDNA 2 / SM 6.4)";
+                    return "rx6000";
+                }
             }
 
             archLabel = "未识别独显";
@@ -2380,12 +2526,44 @@ namespace NovaFSR
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            using (var p = Process.Start(psi))
+            using (var p = new Process { StartInfo = psi })
             {
-                stdout = p.StandardOutput.ReadToEnd();
-                stderr = p.StandardError.ReadToEnd();
-                p.WaitForExit(15000);
-                exitCode = p.HasExited ? p.ExitCode : -1;
+                var outSb = new StringBuilder();
+                var errSb = new StringBuilder();
+                object ioLock = new object();
+
+                p.OutputDataReceived += (s, e) =>
+                {
+                    if (e.Data != null) { lock (ioLock) { outSb.AppendLine(e.Data); } }
+                };
+                p.ErrorDataReceived += (s, e) =>
+                {
+                    if (e.Data != null) { lock (ioLock) { errSb.AppendLine(e.Data); } }
+                };
+
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+
+                bool exited = p.WaitForExit(15000);
+                if (exited)
+                {
+                    p.WaitForExit();
+                    exitCode = p.ExitCode;
+                }
+                else
+                {
+                    try { p.CancelOutputRead(); } catch { }
+                    try { p.CancelErrorRead(); } catch { }
+                    try { if (!p.HasExited) p.Kill(); } catch { }
+                    exitCode = -1;
+                }
+
+                lock (ioLock)
+                {
+                    stdout = outSb.ToString();
+                    stderr = errSb.ToString();
+                }
             }
         }
 
@@ -3585,6 +3763,9 @@ namespace NovaFSR
             sb.AppendLine("OS: " + Environment.OSVersion + " | 64Bit: " + Environment.Is64BitOperatingSystem + " | Admin: " + NativeWin32.IsAdministrator());
             sb.AppendLine("ExePath: " + ExePath);
             sb.AppendLine("PersistentDataDir: " + PersistentDataDir);
+            sb.AppendLine("CybomanPakLocal: " + LocalCybomanExactPakPath + " (Exists=" + File.Exists(LocalCybomanExactPakPath) + ")");
+            sb.AppendLine("CybomanPakCache: " + PersistentCybomanExactPakPath + " (Exists=" + File.Exists(PersistentCybomanExactPakPath) + ")");
+            sb.AppendLine("ResolvedPak: " + CybomanExactPakPath + " (Exists=" + File.Exists(CybomanExactPakPath) + ")");
             sb.AppendLine("BootTaskArmed: " + IsBootRecoveryTaskArmed() + " | TdrDelay: " + GetTdrDelaySeconds() + "s | WuBlocked: " + CheckDriverAutoUpdateStatus().WuDriverUpdatesBlocked + " | Watermark: " + IsFsr4WatermarkEnabled());
 
             var state = LoadState();

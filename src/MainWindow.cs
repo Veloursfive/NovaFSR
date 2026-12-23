@@ -224,12 +224,12 @@ namespace NovaFSR
             headerGrid.Children.Add(brandStack);
 
             var navBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var btnRefresh = CreateSubtleButton("刷新状态", 84, 30);
-            btnRefresh.Margin = new Thickness(0, 0, 8, 0);
+            var btnRefresh = CreateSubtleButton("刷新状态", 76, 30);
+            btnRefresh.Margin = new Thickness(0, 0, 6, 0);
             btnRefresh.Click += async (s, e) => await RefreshAllAsync();
 
-            var btnBackups = CreateSubtleButton("备份目录", 84, 30);
-            btnBackups.Margin = new Thickness(0, 0, 8, 0);
+            var btnBackups = CreateSubtleButton("备份目录", 76, 30);
+            btnBackups.Margin = new Thickness(0, 0, 6, 0);
             btnBackups.Click += (s, e) =>
             {
                 try
@@ -240,15 +240,34 @@ namespace NovaFSR
                 catch { }
             };
 
-            _btnCheckUpdate = CreateSubtleButton("检查更新", 84, 30);
-            _btnCheckUpdate.Margin = new Thickness(0, 0, 8, 0);
+            var btnShortcut = CreateSubtleButton("桌面快捷方式", 96, 30);
+            btnShortcut.Margin = new Thickness(0, 0, 6, 0);
+            btnShortcut.Click += (s, e) =>
+            {
+                string lnkPath, err;
+                if (SelfUpdater.CreateOrUpdateDesktopShortcut(DriverEngine.ExePath, out lnkPath, out err))
+                {
+                    Log("已创建/更新桌面快捷方式：" + lnkPath);
+                    MessageBox.Show(this, "已在桌面创建/更新快捷方式：\n" + lnkPath + "\n\n指向：" + DriverEngine.ExePath,
+                        "桌面快捷方式 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                else
+                {
+                    Log(err);
+                    MessageBox.Show(this, err, "桌面快捷方式 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            };
+
+            _btnCheckUpdate = CreateSubtleButton("检查更新", 82, 30);
+            _btnCheckUpdate.Margin = new Thickness(0, 0, 6, 0);
             _btnCheckUpdate.Click += async (s, e) => await CheckAndShowUpdateAsync(silent: false);
 
-            var btnDisclaimer = CreateSubtleButton("风险说明", 84, 30);
+            var btnDisclaimer = CreateSubtleButton("风险说明", 76, 30);
             btnDisclaimer.Click += (s, e) => ShowRiskDisclaimerModal(forceChoice: false);
 
             navBtns.Children.Add(btnRefresh);
             navBtns.Children.Add(btnBackups);
+            navBtns.Children.Add(btnShortcut);
             navBtns.Children.Add(_btnCheckUpdate);
             navBtns.Children.Add(btnDisclaimer);
             Grid.SetColumn(navBtns, 1);
@@ -1361,6 +1380,21 @@ namespace NovaFSR
             }
 
             Log("NovaFSR v" + DriverEngine.AppVersion + " 已就绪（作者：" + DriverEngine.AuthorName + "） · 备份目录：" + DriverEngine.BackupDir);
+            await Task.Run(() => DriverEngine.SyncCybomanPakCacheIfAvailable());
+
+            var olderInstall = await Task.Run(() => SelfUpdater.FindExistingOlderInstallation());
+            if (olderInstall != null)
+            {
+                bool migrated = ShowMigrateOldVersionModal(olderInstall);
+                if (migrated) return;
+                if (!SelfUpdater.IsDevWorkspaceDir(DriverEngine.BaseDir))
+                    SelfUpdater.SaveInstallRecord(DriverEngine.ExePath, DriverEngine.AppVersion);
+            }
+            else if (!SelfUpdater.IsDevWorkspaceDir(DriverEngine.BaseDir))
+            {
+                SelfUpdater.SaveInstallRecord(DriverEngine.ExePath, DriverEngine.AppVersion);
+            }
+
             await RefreshAllAsync();
 
             if (!_settings.RiskAcknowledged)
@@ -1676,12 +1710,23 @@ namespace NovaFSR
                 }
                 else
                 {
-                    var restartAsk = MessageBox.Show(this,
-                        res.Message + "\n\n是否现在立即重启显卡驱动使修改生效？（屏幕将短暂闪黑 1~3 秒，无需重启电脑）",
-                        "修改成功 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Information);
-                    if (restartAsk == MessageBoxResult.Yes)
+                    var heavyProcs = await Task.Run(() => GpuSpoofEngine.DetectActiveGpuHeavyProcesses());
+                    string action = ShowGpuSpoofEffectModal("修改成功 · NovaFSR", res.Message, heavyProcs);
+                    if (action == "reboot")
+                    {
+                        var rb = MessageBox.Show(this,
+                            "即将重启电脑使显卡型号修改生效，请确认已保存所有工作。\n\n是否立即重启？",
+                            "确认重启 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                        if (rb == MessageBoxResult.Yes)
+                            GpuSpoofEngine.RebootComputer();
+                    }
+                    else if (action == "hotreload")
                     {
                         await ExecuteRestartGpuCoreAsync(gpu.PnpDeviceId);
+                    }
+                    else
+                    {
+                        Log("已保存显卡型号修改，手动重启电脑后稳定生效。");
                     }
                 }
                 await RefreshAllAsync();
@@ -1710,12 +1755,23 @@ namespace NovaFSR
                 }
                 else
                 {
-                    var restartAsk = MessageBox.Show(this,
-                        res.Message + "\n\n是否现在立即重启显卡驱动刷新型号显示？",
-                        "还原成功 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Information);
-                    if (restartAsk == MessageBoxResult.Yes && !string.IsNullOrEmpty(pnpId))
+                    var heavyProcs = await Task.Run(() => GpuSpoofEngine.DetectActiveGpuHeavyProcesses());
+                    string action = ShowGpuSpoofEffectModal("还原成功 · NovaFSR", res.Message, heavyProcs);
+                    if (action == "reboot")
+                    {
+                        var rb = MessageBox.Show(this,
+                            "即将重启电脑使显卡型号还原生效，请确认已保存所有工作。\n\n是否立即重启？",
+                            "确认重启 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                        if (rb == MessageBoxResult.Yes)
+                            GpuSpoofEngine.RebootComputer();
+                    }
+                    else if (action == "hotreload" && !string.IsNullOrEmpty(pnpId))
                     {
                         await ExecuteRestartGpuCoreAsync(pnpId);
+                    }
+                    else
+                    {
+                        Log("已保存显卡型号还原，手动重启电脑后稳定生效。");
                     }
                 }
                 await RefreshAllAsync();
@@ -1725,6 +1781,185 @@ namespace NovaFSR
                 SetBusy(false);
                 UpdateSpoofUi();
             }
+        }
+
+        private string ShowGpuSpoofEffectModal(string title, string resultMessage, List<string> heavyProcs)
+        {
+            string chosen = "later";
+            var dlg = new Window
+            {
+                Title = title,
+                Owner = this,
+                Width = 500,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = _bgCanvas,
+                Foreground = _textPrimary,
+                FontFamily = FontFamily
+            };
+            dlg.SourceInitialized += (s, e) => NativeWin32.ApplySteamDarkWindowStyle(new WindowInteropHelper(dlg).Handle);
+
+            var root = new StackPanel { Margin = new Thickness(22, 18, 22, 20) };
+            root.Children.Add(new TextBlock
+            {
+                Text = resultMessage,
+                FontSize = 14.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _greenFg,
+                TextWrapping = TextWrapping.Wrap
+            });
+
+            root.Children.Add(new TextBlock
+            {
+                Text = "推荐重启电脑生效（最稳定，不会出现长时间黑屏）。\n\n「热重载显卡驱动」会执行内核级卸载并重建整张 AMD 独显：在高刷/DSC/HDR/多屏、双显卡切换或后台运行动态壁纸/录屏/浏览器时，可能黑屏 10~30 秒甚至更久；若黑屏无反应可尝试按 Win+Ctrl+Shift+B 唤醒。",
+                FontSize = 12,
+                Foreground = _textSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 10, 0, 0)
+            });
+
+            if (heavyProcs != null && heavyProcs.Count > 0)
+            {
+                var warnBox = new Border
+                {
+                    Background = _amberBg,
+                    BorderBrush = BrushHex("#5C4620"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(5),
+                    Padding = new Thickness(10, 8, 10, 8),
+                    Margin = new Thickness(0, 10, 0, 0)
+                };
+                warnBox.Child = new TextBlock
+                {
+                    Text = "检测到高占用 GPU 程序正在运行：" + string.Join("、", heavyProcs.ToArray()) + "\n建议直接重启电脑，或先退出上述程序后再尝试热重载。",
+                    FontSize = 11.5,
+                    Foreground = _amberFg,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                root.Children.Add(warnBox);
+            }
+
+            if (IsCurrentGpuPatched() && DriverEngine.IsBootRecoveryTaskArmed())
+            {
+                root.Children.Add(new TextBlock
+                {
+                    Text = "提示：当前 FSR 4 补丁处于开启状态，重启电脑会触发开机自愈自动还原补丁（不会还原显卡型号伪装）。",
+                    FontSize = 11.5,
+                    Foreground = _cyanFg,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 10, 0, 0)
+                });
+            }
+
+            var btnRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 16, 0, 0)
+            };
+
+            var btnHotReload = CreateSubtleButton("热重载显卡驱动", 116, 32);
+            btnHotReload.Margin = new Thickness(0, 0, 8, 0);
+            btnHotReload.Click += (s, e) => { chosen = "hotreload"; dlg.Close(); };
+
+            var btnReboot = CreateSubtleButton("立即重启电脑", 104, 32);
+            btnReboot.Margin = new Thickness(0, 0, 8, 0);
+            btnReboot.Click += (s, e) => { chosen = "reboot"; dlg.Close(); };
+
+            var btnLater = CreateGradientButton("稍后手动重启（推荐）", 148, 32, _steamGreenGrad, _steamGreenHover);
+            btnLater.Click += (s, e) => { chosen = "later"; dlg.Close(); };
+
+            btnRow.Children.Add(btnHotReload);
+            btnRow.Children.Add(btnReboot);
+            btnRow.Children.Add(btnLater);
+            root.Children.Add(btnRow);
+
+            dlg.Content = root;
+            dlg.ShowDialog();
+            return chosen;
+        }
+
+        private bool ShowMigrateOldVersionModal(ExistingInstallInfo olderInstall)
+        {
+            bool startedMigration = false;
+            var dlg = new Window
+            {
+                Title = "检测到旧版本 · NovaFSR",
+                Owner = this,
+                Width = 500,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = _bgCanvas,
+                Foreground = _textPrimary,
+                FontFamily = FontFamily
+            };
+            dlg.SourceInitialized += (s, e) => NativeWin32.ApplySteamDarkWindowStyle(new WindowInteropHelper(dlg).Handle);
+
+            var root = new StackPanel { Margin = new Thickness(22, 18, 22, 20) };
+            root.Children.Add(new TextBlock
+            {
+                Text = string.Format("检测到旧版本：v{0} → v{1}", olderInstall.Version, DriverEngine.AppVersion),
+                FontSize = 16.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = _greenFg
+            });
+            root.Children.Add(new TextBlock
+            {
+                Text = string.Format("来源：{0}\n旧版本位置：{1}\n\n是否自动用当前新版覆盖旧版本目录（同时保留原版驱动备份、同步 cyboman_exact.pak），并从原目录重启？",
+                    olderInstall.Source, olderInstall.ExePath),
+                FontSize = 12,
+                Foreground = _textSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 10)
+            });
+
+            var chkShortcut = new CheckBox
+            {
+                Content = "覆盖后自动创建/更新桌面快捷方式（NovaFSR）",
+                IsChecked = true,
+                Foreground = _textPrimary,
+                FontSize = 12,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            root.Children.Add(chkShortcut);
+
+            var btnRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 16, 0, 0)
+            };
+
+            var btnKeep = CreateSubtleButton("仅在当前目录运行", 126, 32);
+            btnKeep.Margin = new Thickness(0, 0, 8, 0);
+            btnKeep.Click += (s, e) => dlg.Close();
+
+            var btnOverwrite = CreateGradientButton("立即覆盖旧版本并重启（推荐）", 198, 32, _steamGreenGrad, _steamGreenHover);
+            btnOverwrite.Click += (s, e) =>
+            {
+                bool ensureSc = chkShortcut.IsChecked == true;
+                var res = SelfUpdater.LaunchOverwriteExistingInstall(olderInstall.ExePath, ensureSc);
+                if (!res.Success)
+                {
+                    MessageBox.Show(dlg, res.Message, "覆盖升级失败 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                Log(res.Message);
+                startedMigration = true;
+                _allowDirectExit = true;
+                dlg.Close();
+                Application.Current.Shutdown();
+            };
+
+            btnRow.Children.Add(btnKeep);
+            btnRow.Children.Add(btnOverwrite);
+            root.Children.Add(btnRow);
+
+            dlg.Content = root;
+            dlg.ShowDialog();
+            return startedMigration;
         }
 
         private async Task ExecuteRestartGpuCoreAsync(string pnpDeviceId)
@@ -1793,7 +2028,7 @@ namespace NovaFSR
 
                 if (!info.HasUpdate)
                 {
-                    if (!File.Exists(DriverEngine.CybomanExactPakPath))
+                    if (!DriverEngine.IsValidCybomanPakFile(DriverEngine.CybomanExactPakPath))
                     {
                         var dl = MessageBox.Show(this,
                             "当前已是最新版本（v" + DriverEngine.AppVersion + "），但程序目录缺少 cyboman_exact.pak 加速差量包，是否立即自动从 GitHub Release 下载补全？",
@@ -1890,6 +2125,16 @@ namespace NovaFSR
             };
             root.Children.Add(notesBox);
 
+            var chkShortcut = new CheckBox
+            {
+                Content = "升级后自动创建/更新桌面快捷方式（NovaFSR）",
+                IsChecked = true,
+                Foreground = _textPrimary,
+                FontSize = 12,
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            root.Children.Add(chkShortcut);
+
             var txtProg = new TextBlock
             {
                 Text = "",
@@ -1918,6 +2163,8 @@ namespace NovaFSR
             var btnUpgrade = CreateGradientButton("立即一键升级", 122, 32, _steamGreenGrad, _steamGreenHover);
             btnUpgrade.Click += async (s, e) =>
             {
+                bool ensureSc = chkShortcut.IsChecked == true;
+                chkShortcut.IsEnabled = false;
                 btnUpgrade.IsEnabled = false;
                 btnCancel.IsEnabled = false;
                 btnWeb.IsEnabled = false;
@@ -1932,12 +2179,13 @@ namespace NovaFSR
                             ? string.Format("正在下载新版本安装包 ({0}%)...", pct)
                             : "下载完成，正在校验并启动原地替换...";
                     }));
-                }));
+                }, ensureSc));
 
                 if (!res.Success)
                 {
                     txtProg.Foreground = _redFg;
                     txtProg.Text = res.Message;
+                    chkShortcut.IsEnabled = true;
                     btnUpgrade.IsEnabled = true;
                     btnCancel.IsEnabled = true;
                     btnWeb.IsEnabled = true;

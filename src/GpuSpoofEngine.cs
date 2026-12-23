@@ -602,6 +602,54 @@ namespace NovaFSR
             }
         }
 
+        // ==================== Active GPU-Heavy Process Detection ====================
+        public static List<string> DetectActiveGpuHeavyProcesses()
+        {
+            var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "wallpaper32", "Wallpaper Engine (动态壁纸)" },
+                { "wallpaper64", "Wallpaper Engine (动态壁纸)" },
+                { "obs64", "OBS / 直播录屏软件" },
+                { "obs32", "OBS / 直播录屏软件" },
+                { "livehime", "OBS / 直播录屏软件" },
+                { "huyaclient", "OBS / 直播录屏软件" },
+                { "douyulive", "OBS / 直播录屏软件" },
+                { "rtss", "MSI Afterburner / RTSS 监控叠加层" },
+                { "msiafterburner", "MSI Afterburner / RTSS 监控叠加层" },
+                { "deltaforceclient-win64-shipping", "游戏或反作弊进程" },
+                { "df_garena", "游戏或反作弊进程" },
+                { "wegame", "游戏或反作弊进程" },
+                { "ace-tray", "游戏或反作弊进程" }
+            };
+
+            Process[] procs = null;
+            try
+            {
+                procs = Process.GetProcesses();
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    var proc = procs[i];
+                    try
+                    {
+                        string label;
+                        if (map.TryGetValue(proc.ProcessName, out label))
+                            found.Add(label);
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { proc.Dispose(); } catch { }
+                    }
+                }
+            }
+            catch { }
+
+            var list = new List<string>(found);
+            list.Sort(StringComparer.Ordinal);
+            return list;
+        }
+
         // ==================== Restart GPU Driver / Optional Reboot ====================
         public static OperationResult RestartGpuDriver(string pnpDeviceId)
         {
@@ -621,13 +669,49 @@ namespace NovaFSR
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
-                using (var p = Process.Start(psi))
+                using (var p = new Process { StartInfo = psi })
                 {
-                    string stdout = p.StandardOutput.ReadToEnd();
-                    string stderr = p.StandardError.ReadToEnd();
-                    bool exited = p.WaitForExit(15000);
-                    int code = exited ? p.ExitCode : -1;
-                    DriverEngine.AppendLog("guard.log", string.Format("pnputil /restart-device exit={0} out={1}", code, (stdout + " " + stderr).Trim()));
+                    var stdoutSb = new StringBuilder();
+                    var stderrSb = new StringBuilder();
+                    object ioLock = new object();
+
+                    p.OutputDataReceived += (s, e) =>
+                    {
+                        if (e.Data != null)
+                        {
+                            lock (ioLock) { stdoutSb.AppendLine(e.Data); }
+                        }
+                    };
+                    p.ErrorDataReceived += (s, e) =>
+                    {
+                        if (e.Data != null)
+                        {
+                            lock (ioLock) { stderrSb.AppendLine(e.Data); }
+                        }
+                    };
+
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+
+                    bool exited = p.WaitForExit(20000);
+                    if (!exited)
+                    {
+                        try { p.CancelOutputRead(); } catch { }
+                        try { p.CancelErrorRead(); } catch { }
+                        try { if (!p.HasExited) p.Kill(); } catch { }
+                        string partialOut;
+                        lock (ioLock) { partialOut = (stdoutSb.ToString() + " " + stderrSb.ToString()).Trim(); }
+                        DriverEngine.AppendLog("guard.log", string.Format("pnputil /restart-device TIMEOUT (>20s) pnp={0} out={1}", pnpDeviceId, partialOut));
+                        return OperationResult.Fail("显卡驱动热重载超时（超过 20 秒未响应），建议直接重启电脑使修改生效；若屏幕仍黑屏可尝试按 Win+Ctrl+Shift+B。");
+                    }
+
+                    // Flush remaining async OutputDataReceived/ErrorDataReceived callbacks
+                    p.WaitForExit();
+                    int code = p.ExitCode;
+                    string combined;
+                    lock (ioLock) { combined = (stdoutSb.ToString() + " " + stderrSb.ToString()).Trim(); }
+                    DriverEngine.AppendLog("guard.log", string.Format("pnputil /restart-device exit={0} out={1}", code, combined));
 
                     // Exit code 0 = success; 3010 = ERROR_SUCCESS_REBOOT_REQUIRED
                     if (code == 0)

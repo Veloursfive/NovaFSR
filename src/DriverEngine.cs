@@ -91,6 +91,17 @@ namespace NovaFSR
         public string StatusSummary { get; set; }
     }
 
+    public class QualityNativeAaSite
+    {
+        public bool Available { get; set; }
+        public bool AlreadyPatched { get; set; }
+        public int PatchRawOffset { get; set; }
+        public uint PatchRva { get; set; }
+        public byte OriginalByte { get; set; }
+        public byte PatchedByte { get; set; }
+        public string StatusSummary { get; set; }
+    }
+
     public class PatchScanResult
     {
         public PatchScanState State { get; set; }
@@ -103,6 +114,7 @@ namespace NovaFSR
         public DeltaForceCrashFixSite CrashFix { get; set; }
         public Fsr4LiteModelSite LiteModel { get; set; }
         public CybomanExactSite CybomanExact { get; set; }
+        public QualityNativeAaSite QualityNativeAa { get; set; }
     }
 
     public class AmdGpuInfo
@@ -166,6 +178,7 @@ namespace NovaFSR
         public bool EnableBootSelfHeal { get; set; }
         public bool AutoCleanShaderCache { get; set; }
         public bool EnableDeltaForceCrashFix { get; set; }
+        public bool EnableQualityNativeAa { get; set; }
         public bool EnableFsr4LiteModel { get; set; }
         public string Fsr4ModelMode { get; set; }
         public string SelectedPnpDeviceId { get; set; }
@@ -197,6 +210,7 @@ namespace NovaFSR
                 EnableBootSelfHeal = true,
                 AutoCleanShaderCache = false,
                 EnableDeltaForceCrashFix = true,
+                EnableQualityNativeAa = false,
                 EnableFsr4LiteModel = false,
                 Fsr4ModelMode = "Default",
                 SelectedPnpDeviceId = ""
@@ -250,7 +264,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.4.2";
+        public const string AppVersion = "1.4.3";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -1434,6 +1448,102 @@ namespace NovaFSR
             return stub;
         }
 
+        private static QualityNativeAaSite ScanQualityToNativeAa(byte[] data, List<PeSectionRange> execSections)
+        {
+            var site = new QualityNativeAaSite
+            {
+                Available = false,
+                AlreadyPatched = false,
+                StatusSummary = "当前驱动未适配质量档 1.0x Native AA"
+            };
+            if (data == null || execSections == null || execSections.Count == 0)
+                return site;
+
+            ulong imageBase;
+            List<PeSectionRange> allSections;
+            if (!ParsePe64Layout(data, out imageBase, out allSections))
+                return site;
+
+            byte[] pat, mask;
+            ParseMaskPattern("85 C9 74 ?? 83 E9 01 74 ?? 83 E9 01 74 ?? 83 E9 01 74 ?? 83 F9 01 74 ?? 0F 57 C0 C3", out pat, out mask);
+
+            var valid = new List<QualityNativeAaSite>();
+            foreach (var sec in execSections)
+            {
+                int secEnd = sec.RawOffset + sec.RawSize;
+                var hits = SearchInRange(data, sec.RawOffset, sec.RawSize, pat, mask);
+                foreach (int h in hits)
+                {
+                    if (h + 9 >= secEnd) continue;
+                    sbyte d0 = unchecked((sbyte)data[h + 3]);
+                    sbyte d1 = unchecked((sbyte)data[h + 8]);
+                    int t0Raw = h + 4 + d0;
+                    int t1Raw = h + 9 + d1;
+
+                    if (t0Raw < sec.RawOffset || t0Raw + 9 > secEnd) continue;
+                    if (t1Raw < sec.RawOffset || t1Raw + 9 > secEnd) continue;
+
+                    // Target 0 (NATIVE-AA): movss xmm0, [rip+disp32]; ret -> 1.0f (0x3F800000)
+                    if (data[t0Raw] != 0xF3 || data[t0Raw + 1] != 0x0F || data[t0Raw + 2] != 0x10 || data[t0Raw + 3] != 0x05 || data[t0Raw + 8] != 0xC3)
+                        continue;
+
+                    uint t0Rva = sec.VirtualAddress + (uint)(t0Raw - sec.RawOffset);
+                    uint c0Rva = (uint)((long)(t0Rva + 8) + BitConverter.ToInt32(data, t0Raw + 4));
+                    int c0Raw = PeRvaToRaw(allSections, c0Rva);
+                    if (c0Raw < 0 || c0Raw + 4 > data.Length) continue;
+                    if (BitConverter.ToUInt32(data, c0Raw) != 0x3F800000u) continue; // 1.0f
+
+                    int newDisp1 = t0Raw - (h + 9);
+                    if (newDisp1 < -128 || newDisp1 > 127) continue;
+
+                    int patchRaw = h + 8;
+                    uint patchRva = sec.VirtualAddress + (uint)(patchRaw - sec.RawOffset);
+
+                    if (t1Raw == t0Raw)
+                    {
+                        valid.Add(new QualityNativeAaSite
+                        {
+                            Available = true,
+                            AlreadyPatched = true,
+                            PatchRawOffset = patchRaw,
+                            PatchRva = patchRva,
+                            OriginalByte = 0,
+                            PatchedByte = unchecked((byte)(sbyte)newDisp1),
+                            StatusSummary = string.Format("已生效（质量档 1.5x→1.0x · RVA 0x{0:X}）", patchRva)
+                        });
+                    }
+                    else
+                    {
+                        // Target 1 (QUALITY): movss xmm0, [rip+disp32]; ret -> 1.5f (0x3FC00000)
+                        if (data[t1Raw] != 0xF3 || data[t1Raw + 1] != 0x0F || data[t1Raw + 2] != 0x10 || data[t1Raw + 3] != 0x05 || data[t1Raw + 8] != 0xC3)
+                            continue;
+
+                        uint t1Rva = sec.VirtualAddress + (uint)(t1Raw - sec.RawOffset);
+                        uint c1Rva = (uint)((long)(t1Rva + 8) + BitConverter.ToInt32(data, t1Raw + 4));
+                        int c1Raw = PeRvaToRaw(allSections, c1Rva);
+                        if (c1Raw < 0 || c1Raw + 4 > data.Length) continue;
+                        if (BitConverter.ToUInt32(data, c1Raw) != 0x3FC00000u) continue; // 1.5f
+
+                        valid.Add(new QualityNativeAaSite
+                        {
+                            Available = true,
+                            AlreadyPatched = false,
+                            PatchRawOffset = patchRaw,
+                            PatchRva = patchRva,
+                            OriginalByte = data[patchRaw],
+                            PatchedByte = unchecked((byte)(sbyte)newDisp1),
+                            StatusSummary = string.Format("就绪（质量档 1.5x→1.0x · RVA 0x{0:X}）", patchRva)
+                        });
+                    }
+                }
+            }
+
+            if (valid.Count == 1)
+                return valid[0];
+
+            return site;
+        }
+
         private static List<PatternRule> LoadPatternRules()
         {
             try
@@ -2383,6 +2493,7 @@ namespace NovaFSR
                         var crashFix = ScanDeltaForceCrashFix(data, execSections);
                         var liteModel = ScanFsr4LiteModel(data);
                         var cybomanExact = ScanCybomanExact(data, cybomanArch, cybomanSkipReason);
+                        var qualityNativeAa = ScanQualityToNativeAa(data, execSections);
                         foreach (var kv in candidates)
                         {
                             bool alreadyPatched = kv.Value.Item1;
@@ -2398,6 +2509,7 @@ namespace NovaFSR
                                 CrashFix = crashFix,
                                 LiteModel = liteModel,
                                 CybomanExact = cybomanExact,
+                                QualityNativeAa = qualityNativeAa,
                                 Message = string.Format("{0} · {1} 节偏移 0x{2:X}", rule.Name, secName, kv.Key)
                             };
                         }
@@ -2569,7 +2681,7 @@ namespace NovaFSR
 
         // ==================== Core In-Memory Patch Builder (Shared by ApplyPatch & Offline Verification) ====================
         private static byte[] BuildPatchedDriverBytes(byte[] origData, PatchScanResult scan, bool applyCrashFix, bool applyLiteModel,
-            bool applyCybomanExact, string cybomanArch, out int cyboInPlace, out int cyboMoved, out int cyboRefs, out string error)
+            bool applyCybomanExact, string cybomanArch, bool applyQualityNativeAa, out int cyboInPlace, out int cyboMoved, out int cyboRefs, out string error)
         {
             cyboInPlace = 0; cyboMoved = 0; cyboRefs = 0; error = "";
             if (origData == null || scan == null || scan.OriginalBytes == null || scan.PatchedBytes == null)
@@ -2612,6 +2724,20 @@ namespace NovaFSR
                 }
             }
 
+            // P6 (Quality 1.5x -> 1.0x Native AA)
+            if (applyQualityNativeAa)
+            {
+                var naa = scan.QualityNativeAa;
+                if (naa == null || !naa.Available || naa.AlreadyPatched ||
+                    naa.PatchRawOffset < 0 || naa.PatchRawOffset >= buf.Length ||
+                    buf[naa.PatchRawOffset] != naa.OriginalByte)
+                {
+                    error = "质量档 1.0x Native AA 目标字节校验失败。";
+                    return null;
+                }
+                buf[naa.PatchRawOffset] = naa.PatchedByte;
+            }
+
             // P4 (FSR 4.1.2 Lite) vs P5 (Cyboman Exact) - mutually exclusive
             if (applyLiteModel)
             {
@@ -2637,8 +2763,8 @@ namespace NovaFSR
             return buf;
         }
 
-        /// <summary>Offline regression helper: applies P2+(P3)+(P4 or P5) to a standalone temporary DLL copy without touching DriverStore.</summary>
-        public static OperationResult ApplyPatchToStandaloneCopy(string filePath, string cybomanArch, bool enableDeltaForceCrashFix, Fsr4ModelMode modelMode)
+        /// <summary>Offline regression helper: applies P2+(P3)+(P4 or P5)+(P6) to a standalone temporary DLL copy without touching DriverStore.</summary>
+        public static OperationResult ApplyPatchToStandaloneCopy(string filePath, string cybomanArch, bool enableDeltaForceCrashFix, Fsr4ModelMode modelMode, bool enableQualityNativeAa = false)
         {
             var scan = ScanAmdxcffx(filePath, cybomanArch, null);
             if (scan.State != PatchScanState.OriginalPatchable)
@@ -2647,13 +2773,16 @@ namespace NovaFSR
             bool applyCrashFix = enableDeltaForceCrashFix && scan.CrashFix != null && scan.CrashFix.Available && !scan.CrashFix.AlreadyPatched;
             bool applyLiteModel = modelMode == Fsr4ModelMode.Lite && scan.LiteModel != null && scan.LiteModel.Available && !scan.LiteModel.AlreadyPatched;
             bool applyCybomanExact = modelMode == Fsr4ModelMode.CybomanExact && scan.CybomanExact != null && scan.CybomanExact.Available && !scan.CybomanExact.AlreadyPatched;
+            bool applyQualityNativeAa = enableQualityNativeAa && scan.QualityNativeAa != null && scan.QualityNativeAa.Available && !scan.QualityNativeAa.AlreadyPatched;
             if (modelMode == Fsr4ModelMode.CybomanExact && !applyCybomanExact)
                 return OperationResult.Fail("Cyboman Exact 不可用：" + (scan.CybomanExact != null ? scan.CybomanExact.StatusSummary : "null"));
+            if (enableQualityNativeAa && !applyQualityNativeAa)
+                return OperationResult.Fail("质量档 1.0x Native AA 不可用：" + (scan.QualityNativeAa != null ? scan.QualityNativeAa.StatusSummary : "null"));
 
             byte[] origData = File.ReadAllBytes(filePath);
             int inPlace, moved, refs;
             string err;
-            byte[] patched = BuildPatchedDriverBytes(origData, scan, applyCrashFix, applyLiteModel, applyCybomanExact, cybomanArch,
+            byte[] patched = BuildPatchedDriverBytes(origData, scan, applyCrashFix, applyLiteModel, applyCybomanExact, cybomanArch, applyQualityNativeAa,
                 out inPlace, out moved, out refs, out err);
             if (patched == null) return OperationResult.Fail(err);
 
@@ -2675,14 +2804,15 @@ namespace NovaFSR
             bool cfOk = !applyCrashFix || (post.CrashFix != null && post.CrashFix.AlreadyPatched);
             bool liteOk = !applyLiteModel || (post.LiteModel != null && post.LiteModel.AlreadyPatched);
             bool cyboOk = !applyCybomanExact || (post.CybomanExact != null && post.CybomanExact.AlreadyPatched);
-            if (post.State != PatchScanState.Patched || !cfOk || !liteOk || !cyboOk)
+            bool naaOk = !applyQualityNativeAa || (post.QualityNativeAa != null && post.QualityNativeAa.AlreadyPatched);
+            if (post.State != PatchScanState.Patched || !cfOk || !liteOk || !cyboOk || !naaOk)
                 return OperationResult.Fail("写入后重扫校验失败");
-            return OperationResult.Ok(string.Format("OK: mode={0}, cf={1}, lite={2}, cybo={3} (inPlace={4}, moved={5}, refs={6})",
-                modelMode, applyCrashFix, applyLiteModel, applyCybomanExact, inPlace, moved, refs));
+            return OperationResult.Ok(string.Format("OK: mode={0}, cf={1}, lite={2}, cybo={3}, naa={4} (inPlace={5}, moved={6}, refs={7})",
+                modelMode, applyCrashFix, applyLiteModel, applyCybomanExact, applyQualityNativeAa, inPlace, moved, refs));
         }
 
-        // ==================== Apply Temporary Patch (P2 PublicKey + P3 DeltaForce Fix + P4 Lite / P5 Cyboman Exact) ====================
-        public static OperationResult ApplyPatch(AmdGpuInfo gpu, bool enableBootSelfHeal, bool enableDeltaForceCrashFix = true, bool enableFsr4LiteModel = false, Fsr4ModelMode? modelModeOverride = null)
+        // ==================== Apply Temporary Patch (P2 PublicKey + P3 DeltaForce Fix + P4 Lite / P5 Cyboman Exact + P6 Native AA) ====================
+        public static OperationResult ApplyPatch(AmdGpuInfo gpu, bool enableBootSelfHeal, bool enableDeltaForceCrashFix = true, bool enableFsr4LiteModel = false, Fsr4ModelMode? modelModeOverride = null, bool enableQualityNativeAa = false)
         {
             if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath) || !File.Exists(gpu.AmdxcffxPath))
                 return OperationResult.Fail("未找到有效的 amdxcffx64.dll 文件。");
@@ -2772,11 +2902,12 @@ namespace NovaFSR
             bool applyCrashFix = enableDeltaForceCrashFix && scan.CrashFix != null && scan.CrashFix.Available && !scan.CrashFix.AlreadyPatched;
             bool applyLiteModel = effectiveMode == Fsr4ModelMode.Lite && scan.LiteModel != null && scan.LiteModel.Available && !scan.LiteModel.AlreadyPatched;
             bool applyCybomanExact = effectiveMode == Fsr4ModelMode.CybomanExact && scan.CybomanExact != null && scan.CybomanExact.Available && !scan.CybomanExact.AlreadyPatched;
+            bool applyQualityNativeAa = enableQualityNativeAa && scan.QualityNativeAa != null && scan.QualityNativeAa.Available && !scan.QualityNativeAa.AlreadyPatched;
 
             byte[] origBytes = File.ReadAllBytes(targetPath);
             int cyboInPlace, cyboMoved, cyboRefs;
             string buildErr;
-            byte[] patchedBytes = BuildPatchedDriverBytes(origBytes, scan, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch,
+            byte[] patchedBytes = BuildPatchedDriverBytes(origBytes, scan, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch, applyQualityNativeAa,
                 out cyboInPlace, out cyboMoved, out cyboRefs, out buildErr);
             if (patchedBytes == null)
                 return OperationResult.Fail(buildErr);
@@ -2785,6 +2916,7 @@ namespace NovaFSR
             if (applyCrashFix) ruleSummary += " + 三角洲防闪退(P3)";
             if (applyLiteModel) ruleSummary += " + FSR 4.1.2 Lite(P4)";
             if (applyCybomanExact) ruleSummary += " + Cyboman Exact(P5:" + targetArch + ")";
+            if (applyQualityNativeAa) ruleSummary += " + 质量档1.0x Native AA(P6)";
             var state = new GuardState
             {
                 PendingRecovery = true,
@@ -2856,14 +2988,15 @@ namespace NovaFSR
                 try { NativeWin32.ApplyFileSddl(targetPath, origSddl); } catch { }
             }
 
-            // 8. Verify post-patch hash and bytes (P2, P3, P4/P5)
+            // 8. Verify post-patch hash and bytes (P2, P3, P4/P5, P6)
             string newSha = ComputeSha256(targetPath);
             var postScan = ScanAmdxcffx(targetPath, targetArch, skipReason);
             bool crashFixOk = !applyCrashFix || (postScan.CrashFix != null && postScan.CrashFix.AlreadyPatched);
             bool liteModelOk = !applyLiteModel || (postScan.LiteModel != null && postScan.LiteModel.AlreadyPatched);
             bool cyboOk = !applyCybomanExact || (postScan.CybomanExact != null && postScan.CybomanExact.AlreadyPatched);
+            bool naaOk = !applyQualityNativeAa || (postScan.QualityNativeAa != null && postScan.QualityNativeAa.AlreadyPatched);
             if (string.Equals(newSha, origSha, StringComparison.OrdinalIgnoreCase) ||
-                postScan.State != PatchScanState.Patched || !crashFixOk || !liteModelOk || !cyboOk)
+                postScan.State != PatchScanState.Patched || !crashFixOk || !liteModelOk || !cyboOk || !naaOk)
             {
                 RestoreOriginal(false);
                 return OperationResult.Fail("补丁写入后校验未通过，已自动回滚至官方原版。");
@@ -2871,8 +3004,8 @@ namespace NovaFSR
 
             state.PatchedSha256 = newSha;
             SaveState(state);
-            AppendLog("guard.log", string.Format("Applied patch P2=0x{0:X}, P3_CrashFix={1}, P4_Fsr4Lite={2}, P5_CybomanExact={3}({4},inPlace={5},moved={6},refs={7}) -> {8} | BootTask={9}",
-                scan.PatchOffset, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch, cyboInPlace, cyboMoved, cyboRefs, targetPath, state.BootTaskArmed));
+            AppendLog("guard.log", string.Format("Applied patch P2=0x{0:X}, P3_CrashFix={1}, P4_Fsr4Lite={2}, P5_CybomanExact={3}({4},inPlace={5},moved={6},refs={7}), P6_QualityNativeAa={8} -> {9} | BootTask={10}",
+                scan.PatchOffset, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch, cyboInPlace, cyboMoved, cyboRefs, applyQualityNativeAa, targetPath, state.BootTaskArmed));
 
             var extras = new List<string>();
             if (applyCrashFix) extras.Add("三角洲防闪退内核修复");
@@ -2880,6 +3013,8 @@ namespace NovaFSR
             else if (effectiveMode == Fsr4ModelMode.CybomanExact) extras.Add("Cyboman Exact 已跳过：" + (scan.CybomanExact != null ? scan.CybomanExact.StatusSummary : skipReason));
             if (applyLiteModel) extras.Add("FSR 4.1.2 Lite 高性能模型");
             else if (effectiveMode == Fsr4ModelMode.Lite) extras.Add("当前驱动不含 4.1.2 Lite，已使用默认模型");
+            if (applyQualityNativeAa) extras.Add("质量档 1.0x Native AA");
+            else if (enableQualityNativeAa) extras.Add("质量档 1.0x Native AA 当前驱动未适配已跳过");
             string extraText = extras.Count > 0 ? ("（" + string.Join(" · ", extras.ToArray()) + "）") : "";
 
             return OperationResult.Ok(string.Format("FSR 4 补丁已生效{0}{1}",
@@ -3792,6 +3927,8 @@ namespace NovaFSR
                     sb.AppendLine("    Fsr4Lite: Avail=" + g.Scan.LiteModel.Available + " | Patched=" + g.Scan.LiteModel.AlreadyPatched + " | " + g.Scan.LiteModel.StatusSummary);
                 if (g.Scan != null && g.Scan.CybomanExact != null)
                     sb.AppendLine("    CybomanExact: Pak=" + g.Scan.CybomanExact.PakPresent + " | Arch=" + g.Scan.CybomanExact.TargetArch + " | Avail=" + g.Scan.CybomanExact.Available + " | Patched=" + g.Scan.CybomanExact.AlreadyPatched + " | " + g.Scan.CybomanExact.StatusSummary);
+                if (g.Scan != null && g.Scan.QualityNativeAa != null)
+                    sb.AppendLine("    QualityNativeAa: Avail=" + g.Scan.QualityNativeAa.Available + " | Patched=" + g.Scan.QualityNativeAa.AlreadyPatched + " | " + g.Scan.QualityNativeAa.StatusSummary);
             }
 
             var dxgiList = NativeWin32.QueryDxgiAdapterSummaries();

@@ -85,6 +85,7 @@ namespace NovaFSR
 
         private CheckBox _chkBootSelfHeal;
         private CheckBox _chkDeltaForceFix;
+        private CheckBox _chkQualityNativeAa;
         private RadioButton _rbModelDefault;
         private RadioButton _rbModelCybomanExact;
         private RadioButton _rbModelLite;
@@ -120,7 +121,7 @@ namespace NovaFSR
 
             _settings = DriverEngine.LoadSettings();
 
-            Title = "NovaFSR";
+            Title = "NovaFSR v" + DriverEngine.AppVersion + " · 免费开源（严禁倒卖）";
             Width = 860;
             Height = 815;
             MinWidth = 780;
@@ -377,16 +378,16 @@ namespace NovaFSR
             fGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             fGrid.Children.Add(new TextBlock
             {
-                Text = "NovaFSR v" + DriverEngine.AppVersion + "  ·  作者：" + DriverEngine.AuthorName,
+                Text = "NovaFSR v" + DriverEngine.AppVersion + "  ·  作者：" + DriverEngine.AuthorName + "  ·  GPL-3.0 免费开源",
                 FontSize = 11.5,
                 Foreground = _textMuted,
                 VerticalAlignment = VerticalAlignment.Center
             });
             var fRight = new TextBlock
             {
-                Text = "仅供图形兼容性研究与学习，风险自担",
+                Text = "本软件完全免费，严禁倒卖！如花钱购买请立即退款 · 仅供学习研究",
                 FontSize = 11.5,
-                Foreground = _textMuted,
+                Foreground = _amberFg,
                 VerticalAlignment = VerticalAlignment.Center
             };
             Grid.SetColumn(fRight, 1);
@@ -547,6 +548,13 @@ namespace NovaFSR
             _chkDeltaForceFix.Checked += (s, e) => { _settings.EnableDeltaForceCrashFix = true; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
             _chkDeltaForceFix.Unchecked += (s, e) => { _settings.EnableDeltaForceCrashFix = false; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
             sp.Children.Add(_chkDeltaForceFix);
+
+            _chkQualityNativeAa = CreateSteamToggle("质量优先强制 1.0x Native AA（等效 DLAA）", _settings.EnableQualityNativeAa);
+            _chkQualityNativeAa.Margin = new Thickness(0, 2, 0, 5);
+            _chkQualityNativeAa.ToolTip = "P6 补丁：在驱动侧将 FSR「质量优先」默认 1.5x 倍率覆写为 1.0x 原生分辨率（等效 DLAA），完全不动游戏文件。已实测支持《三角洲行动》（水印显示 NATIVE-AA 1.00x），建议进游戏后切一次 FSR 档位确认生效。";
+            _chkQualityNativeAa.Checked += (s, e) => { _settings.EnableQualityNativeAa = true; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
+            _chkQualityNativeAa.Unchecked += (s, e) => { _settings.EnableQualityNativeAa = false; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
+            sp.Children.Add(_chkQualityNativeAa);
 
             // 3-tier mutually exclusive FSR 4 model selector
             var modelBox = CreateInnerRow();
@@ -812,6 +820,36 @@ namespace NovaFSR
             qqGrid.Children.Add(btnCopyQq);
             qqBox.Child = qqGrid;
             sp.Children.Add(qqBox);
+
+            // Free & Open-Source Anti-Resale Notice (fills right-card lower blank area)
+            var freeNoticeBox = new Border
+            {
+                Background = BrushHex("#291E1C"),
+                BorderBrush = BrushHex("#7A3E36"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(11, 9, 11, 9),
+                Margin = new Thickness(0, 8, 0, 0)
+            };
+            var freeNoticeSp = new StackPanel();
+            freeNoticeSp.Children.Add(new TextBlock
+            {
+                Text = "免费开源声明 · 严禁任何形式倒卖",
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = _amberFg
+            });
+            freeNoticeSp.Children.Add(new TextBlock
+            {
+                Text = "NovaFSR 由作者「时一Five」基于 GPL-3.0 协议完全免费开源，从未在任何平台收费售卖或授权代售。如果您是花钱购买本软件，请立即申请退款并举报无良倒卖商！免费原版请加 QQ 群 1132943188 或前往 GitHub 获取。",
+                FontSize = 11.5,
+                Foreground = _textPrimary,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 17,
+                Margin = new Thickness(0, 4, 0, 0)
+            });
+            freeNoticeBox.Child = freeNoticeSp;
+            sp.Children.Add(freeNoticeBox);
 
             card.Child = sp;
             return card;
@@ -2257,7 +2295,23 @@ namespace NovaFSR
             bool liteActive = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched;
             bool cyboAvail = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.Available;
             bool cyboActive = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.AlreadyPatched;
+            bool naaAvail = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.Available;
+            bool naaActive = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.AlreadyPatched;
             Fsr4ModelMode selectedMode = GetSelectedModelModeFromUi();
+
+            if (_chkQualityNativeAa != null)
+            {
+                if (g.Scan != null && (isPatched || isPatchable) && !naaAvail)
+                {
+                    _chkQualityNativeAa.IsEnabled = false;
+                    _chkQualityNativeAa.Content = "质量优先强制 1.0x Native AA（当前驱动暂未适配）";
+                }
+                else
+                {
+                    _chkQualityNativeAa.IsEnabled = true;
+                    _chkQualityNativeAa.Content = "质量优先强制 1.0x Native AA（等效 DLAA）";
+                }
+            }
 
             if (isPatched)
             {
@@ -2297,6 +2351,9 @@ namespace NovaFSR
                     heroHeadline = "FSR 4 补丁已启用（未含防闪退修复）";
                 }
 
+                if (naaActive)
+                    heroHeadline += " + 1.0x Native AA";
+
                 SetHeroStatus(pillLabel, _amberBg, _amberFg, heroHeadline);
                 _btnApplyPatch.Visibility = Visibility.Collapsed;
                 _btnRestorePatch.Visibility = Visibility.Visible;
@@ -2312,6 +2369,11 @@ namespace NovaFSR
                 {
                     _recoveryBanner.Visibility = Visibility.Visible;
                     _recoveryBannerText.Text = "检测到旧版补丁（未含三角洲防闪退修复），请先恢复原版后再重新启用。";
+                }
+                else if (_recoveryBanner.Visibility != Visibility.Visible && (hasPending || _hasRecoverableBackup) && naaAvail && _chkQualityNativeAa != null && (_chkQualityNativeAa.IsChecked == true) != naaActive)
+                {
+                    _recoveryBanner.Visibility = Visibility.Visible;
+                    _recoveryBannerText.Text = "已更改「质量优先 1.0x Native AA」开关，请先点击右侧恢复原版驱动，再重新启用即可生效。";
                 }
             }
             else if (isPatchable)
@@ -2441,6 +2503,9 @@ namespace NovaFSR
             else if (isPatchable && liteAvail)
                 modelTag = "  ·  支持 4.1.2 Lite";
 
+            if (isPatched && naaActive)
+                modelTag += "  ·  质量档 1.0x AA";
+
             bool belowMinDriver = IsAdrenalinBelowMin(g.FriendlyDriverVersion);
             _gpuMetaLine.Text = string.Format("显卡：{0}  ·  驱动 {1}{2}",
                 g.DisplayName, g.ShownDriverVersion, belowMinDriver ? "（驱动偏旧，需 26.10.1+）" : "（要求 26.10.1+）");
@@ -2489,16 +2554,18 @@ namespace NovaFSR
             {
                 bool enableBoot = _chkBootSelfHeal.IsChecked == true;
                 bool enableCrashFix = _chkDeltaForceFix.IsChecked == true;
+                bool enableQualityNativeAa = _chkQualityNativeAa != null && _chkQualityNativeAa.IsChecked == true;
                 Fsr4ModelMode modelMode = GetSelectedModelModeFromUi();
                 var gpu = _selectedGpu;
 
                 var descParts = new List<string>();
                 if (enableCrashFix) descParts.Add("三角洲防闪退修复");
+                if (enableQualityNativeAa) descParts.Add("质量档 1.0x Native AA");
                 if (modelMode == Fsr4ModelMode.CybomanExact) descParts.Add("Cyboman Exact 加速");
                 else if (modelMode == Fsr4ModelMode.Lite) descParts.Add("FSR 4.1.2 Lite 高性能模型");
                 string descExtra = descParts.Count > 0 ? (" 与" + string.Join("、", descParts.ToArray())) : "";
                 Log("正在备份原版驱动、写入 FSR 4" + descExtra + " 并重算 PE 校验和...");
-                var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix, modelMode == Fsr4ModelMode.Lite, modelMode));
+                var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix, modelMode == Fsr4ModelMode.Lite, modelMode, enableQualityNativeAa));
                 if (!res.Success)
                 {
                     ShowOperationError("启用失败", res);
@@ -2513,6 +2580,8 @@ namespace NovaFSR
                         cacheHint = "\n\n提示：首次切换至 FSR 4.1.2 Lite 模型，建议先点击「立即清理」清除 AMD 旧着色器缓存后再进游戏；游玩结束后记得回来点击「恢复原版驱动」。";
                     else
                         cacheHint = "\n\n建议进游戏后自行重新预热一次着色器；游玩结束后记得回来点击「恢复原版驱动」。";
+                    if (enableQualityNativeAa)
+                        cacheHint += "\n\n【1.0x Native AA 提示】游戏内选择「质量优先」即按 1.00x 原生分辨率运行（等效 DLAA）；建议首次启用后在画质设置中切一次 FSR 档位（如平衡 → 质量优先），开启超分水印可确认显示 NATIVE-AA 1.00x。";
                     MessageBox.Show(this,
                         res.Message + cacheHint,
                         "NovaFSR · 启用成功", MessageBoxButton.OK, MessageBoxImage.Information);

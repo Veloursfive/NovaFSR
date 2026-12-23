@@ -9,8 +9,8 @@ using System.Windows;
 [assembly: AssemblyCompany("时一Five")]
 [assembly: AssemblyProduct("NovaFSR")]
 [assembly: AssemblyCopyright("Copyright © 2026 时一Five")]
-[assembly: AssemblyVersion("1.4.2.0")]
-[assembly: AssemblyFileVersion("1.4.2.0")]
+[assembly: AssemblyVersion("1.4.3.0")]
+[assembly: AssemblyFileVersion("1.4.3.0")]
 
 namespace NovaFSR
 {
@@ -113,6 +113,9 @@ namespace NovaFSR
                         " | Arch=" + g.Scan.CybomanExact.TargetArch +
                         " | Avail=" + g.Scan.CybomanExact.Available +
                         " | Patched=" + g.Scan.CybomanExact.AlreadyPatched + " | " + g.Scan.CybomanExact.StatusSummary);
+                if (g.Scan != null && g.Scan.QualityNativeAa != null)
+                    Console.WriteLine("    QualityNativeAa: Avail=" + g.Scan.QualityNativeAa.Available +
+                        " | Patched=" + g.Scan.QualityNativeAa.AlreadyPatched + " | " + g.Scan.QualityNativeAa.StatusSummary);
                 var sp = GpuSpoofEngine.InspectGpu(g);
                 Console.WriteLine("    GpuSpoof: State=" + sp.State + " | Orig=" + sp.OriginalHardwareName + " | " + sp.Summary);
             }

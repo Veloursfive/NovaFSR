@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -12,44 +12,22 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
-using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
 namespace NovaFSR
 {
     public class MainWindow : Window
     {
-        // Steam Client Modern Dark Palette
-        private readonly SolidColorBrush _bgCanvas = BrushHex("#171A21");
-        private readonly SolidColorBrush _bgCard = BrushHex("#1E2530");
-        private readonly SolidColorBrush _bgInner = BrushHex("#151A22");
-        private readonly SolidColorBrush _borderHair = BrushHex("#2A3646");
-        private readonly SolidColorBrush _borderAccent = BrushHex("#2A475E");
+        private static readonly int[][] OutputPresets = new int[][]
+        {
+            new int[] { 2560, 1440 },
+            new int[] { 1920, 1080 },
+            new int[] { 3840, 2160 }
+        };
 
-        private readonly SolidColorBrush _textPrimary = BrushHex("#E5E9F0");
-        private readonly SolidColorBrush _textSecondary = BrushHex("#8F98A0");
-        private readonly SolidColorBrush _textMuted = BrushHex("#66707B");
-
-        private readonly LinearGradientBrush _steamBlueGrad;
-        private readonly LinearGradientBrush _steamBlueHover;
-        private readonly LinearGradientBrush _steamGreenGrad;
-        private readonly LinearGradientBrush _steamGreenHover;
-        private readonly LinearGradientBrush _heroGrad;
-        private readonly LinearGradientBrush _headerGrad;
-
-        private readonly SolidColorBrush _subtleBtnBg = BrushHex("#2A3340");
-        private readonly SolidColorBrush _subtleBtnHover = BrushHex("#374354");
-
-        private readonly SolidColorBrush _greenFg = BrushHex("#8ED629");
-        private readonly SolidColorBrush _greenBg = BrushHex("#1F3624");
-        private readonly SolidColorBrush _amberFg = BrushHex("#F0B429");
-        private readonly SolidColorBrush _amberBg = BrushHex("#382C18");
-        private readonly SolidColorBrush _redFg = BrushHex("#F26D6D");
-        private readonly SolidColorBrush _redBg = BrushHex("#3B1E22");
-        private readonly SolidColorBrush _cyanFg = BrushHex("#66C0F4");
-
-        // State
+        // Core State
         private List<AmdGpuInfo> _gpus = new List<AmdGpuInfo>();
         private AmdGpuInfo _selectedGpu;
         private GpuSpoofStatus _spoofStatus;
@@ -58,179 +36,1685 @@ namespace NovaFSR
         private UserSettings _settings;
         private int _busyDepth;
         private bool _isBusy { get { return _busyDepth > 0; } }
-        private bool _allowDirectExit;
         private bool _suppressGpuComboEvent;
-        private bool _seenGameRunning;
-        private bool _notifiedGameExit;
+        private bool _isPreviewSnapshotMode;
 
-        private Forms.NotifyIcon _trayIcon;
-        private DispatcherTimer _gameWatchTimer;
+        private int _outWidth = 2560;
+        private int _outHeight = 1440;
+        private int _outPresetIdx;
+
+        // Single-instance listener
         private EventWaitHandle _activateEvent;
         private RegisteredWaitHandle _activateWaitReg;
 
-        // Controls
-        private Button _btnCheckUpdate;
-        private Border _recoveryBanner;
-        private TextBlock _recoveryBannerText;
+        // Root & Responsive Containers
+        private Border _chassisBorder;
+        private Grid _mainPanelGrid;
+        private BlurEffect _overlayBlur;
+        private Grid _headerGrid;
+        private Border _ventGrid;
+        private StackPanel _headerChipsPanel;
+        private Grid _machGrid;
+        private ColumnDefinition _colLeft;
+        private ColumnDefinition _colRight;
+        private StackPanel _leftBank;
+        private Border _lcdOuter;
+        private Border _lcdBezel;
+        private Border _footerBorder;
+        private Grid _footerGrid;
 
-        private Ellipse _statusDot;
-        private Border _statusPill;
-        private TextBlock _statusPillText;
-        private TextBlock _heroTitle;
-        private TextBlock _gpuMetaLine;
-        private TextBlock _dllMetaLine;
-        private TextBlock _bootStateCaption;
-        private Button _btnApplyPatch;
-        private Button _btnRestorePatch;
+        // Header Controls
+        private Button _btnVersionChip;
+        private Button _btnToolsChip;
+        private Button _btnLogsChip;
+        private Border _winKeyWell;
+        private Button _btnMinimize;
+        private Button _btnClose;
 
-        private CheckBox _chkBootSelfHeal;
-        private CheckBox _chkDeltaForceFix;
-        private CheckBox _chkQualityNativeAa;
-        private RadioButton _rbModelDefault;
-        private RadioButton _rbModelCybomanExact;
-        private RadioButton _rbModelLite;
-        private TextBlock _txtModelHint;
+        // LCD Readout Controls
+        private Ellipse _lcdStateDot;
+        private TextBlock _lcdStateText;
+        private TextBlock _lcdDriverText;
+        private TextBlock _lcdDeviceName;
+        private Border _lcdSpoofTag;
+        private Button _lcdGpuCycleBtn;
+        private TextBlock _lcdInternalRes;
+        private TextBlock _lcdOutputRes;
+        private Button _lcdOutputCycleBtn;
+        private UIElement _lcdFlowArrows;
+
+        // Model Key Group
+        private Button _btnModelDefault;
+        private Button _btnModelExact;
+        private Button _btnModelLite;
+        private Border _ledModelDefault;
+        private Border _ledModelExact;
+        private Border _ledModelLite;
+        private TextBlock _txtModelDefault;
+        private TextBlock _txtModelExact;
+        private TextBlock _txtModelLite;
+
+        // Knob Control
+        private TitaniumKnobControl _knob;
+
+        // Footer Controls
+        private Button _btnGuard;
+        private TextBlock _txtGuardCount;
+        private Button _btnRisk;
+        private Button _btnDocs;
+        private Border _powerLed;
+        private Button _btnPower;
+        private TextBlock _txtPowerLabel;
+
+        // Overlay Sheet System
+        private Grid _overlayVeil;
+        private Border _overlaySheet;
+        private TextBlock _overlayTitle;
+        private Button _btnCloseOverlaySheet;
+        private ContentControl _overlayBody;
+        private UIElement _overlayRestoreFocus;
+        private string _activeOverlayKind = "";
+        private bool _overlayDismissible = true;
+
+        // Embedded Sheet Controls (kept alive across opens for seamless state binding)
+        private StackPanel _toolsContentHost;
+        private ScrollViewer _toolsScrollViewer;
+        private ComboBox _cmbGpu;
+        private Button _btnRefreshEnv;
         private Button _btnCleanCache;
         private TextBlock _txtTdrStatus;
         private Button _btnToggleTdr;
         private TextBlock _txtWatermarkStatus;
         private Button _btnToggleWatermark;
-
-        private ComboBox _cmbGpu;
         private TextBlock _txtWuStatus;
         private Button _btnToggleWu;
-
-        private Border _spoofPill;
-        private TextBlock _spoofPillText;
-        private TextBlock _txtSpoofInfo;
+        private TextBlock _txtSpoofStatus;
         private Button _btnSpoofApply;
         private Button _btnSpoofRestore;
-
         private TextBlock _txtDiagHint;
         private StackPanel _diagResultPanel;
+
+        private Grid _logsContentHost;
         private TextBox _txtLog;
+        private readonly StringBuilder _logBuffer = new StringBuilder();
+
+        // Snapshot preview fields (only set by ApplyVisualVerificationSnapshot)
+        private bool _snapPowered;
+        private bool _snapSafe = true;
+        private bool _snapRecover = true;
+        private Fsr4ModelMode _snapModel = Fsr4ModelMode.CybomanExact;
 
         public MainWindow()
         {
-            _steamBlueGrad = CreateGrad("#06BFFF", "#2D73FF", 0, 0, 1, 0);
-            _steamBlueHover = CreateGrad("#2ACAFF", "#4785FF", 0, 0, 1, 0);
-            _steamGreenGrad = CreateGrad("#75B022", "#588A1B", 0, 0, 1, 0);
-            _steamGreenHover = CreateGrad("#8ED629", "#6AA621", 0, 0, 1, 0);
-            _heroGrad = CreateGrad("#1F2D3D", "#19222D", 0, 0, 1, 1);
-            _headerGrad = CreateGrad("#1B2838", "#171A21", 0, 0, 0, 1);
-
             _settings = DriverEngine.LoadSettings();
+            DetectPrimaryOutputResolution();
 
-            Title = "NovaFSR v" + DriverEngine.AppVersion + " · 免费开源（严禁倒卖）";
-            Width = 860;
-            Height = 815;
-            MinWidth = 780;
-            MinHeight = 700;
+            Title = "NovaFSR v" + DriverEngine.AppVersion;
+            Width = 992;
+            Height = 627;
+            MinWidth = 680;
+            MinHeight = 520;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            FontFamily = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI");
-            Background = _bgCanvas;
-            Foreground = _textPrimary;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            ResizeMode = ResizeMode.CanResize;
+            Background = Brushes.Transparent;
+            Foreground = TitaniumPalette.Ink;
+            FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
             AllowDrop = true;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
-            SourceInitialized += OnSourceInitialized;
             Loaded += OnLoaded;
-            Closing += OnWindowClosing;
             Closed += OnWindowClosed;
+            SizeChanged += OnWindowSizeChanged;
             DragOver += OnWindowDragOver;
             Drop += OnWindowDrop;
+            PreviewKeyDown += OnWindowPreviewKeyDown;
 
             BuildUi();
-            InitTrayAndGameWatcher();
+            InitSingleInstanceListener();
+            ApplyResponsiveLayout(Width);
         }
 
-        private static SolidColorBrush BrushHex(string hex)
+        private void DetectPrimaryOutputResolution()
         {
-            var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
-            b.Freeze();
-            return b;
+            try
+            {
+                int w = Forms.Screen.PrimaryScreen.Bounds.Width;
+                int h = Forms.Screen.PrimaryScreen.Bounds.Height;
+                if (w >= 640 && h >= 480)
+                {
+                    _outWidth = w;
+                    _outHeight = h;
+                    _outPresetIdx = -1;
+                    return;
+                }
+            }
+            catch { }
+            _outWidth = 2560;
+            _outHeight = 1440;
+            _outPresetIdx = 0;
         }
 
-        private static LinearGradientBrush CreateGrad(string c1, string c2, double x1, double y1, double x2, double y2)
+        private void BuildUi()
         {
-            var g = new LinearGradientBrush(
-                (Color)ColorConverter.ConvertFromString(c1),
-                (Color)ColorConverter.ConvertFromString(c2),
-                new Point(x1, y1), new Point(x2, y2));
-            g.Freeze();
+            var outerHost = new Grid { Background = Brushes.Transparent };
+
+            // Outer Titanium Silver Chassis
+            _chassisBorder = new Border
+            {
+                CornerRadius = new CornerRadius(21),
+                BorderBrush = TitaniumPalette.ChassisBorder,
+                BorderThickness = new Thickness(1),
+                Background = TitaniumPalette.ChassisBrush(),
+                ClipToBounds = true
+            };
+
+            var chassisLayers = new Grid();
+
+            // Layer 0: Subtle horizontal brushed aluminum grain
+            chassisLayers.Children.Add(new Rectangle
+            {
+                Fill = TitaniumTextures.GetBrushedMetalBrush(),
+                RadiusX = 20,
+                RadiusY = 20,
+                IsHitTestVisible = false
+            });
+
+            // Layer 1: Inner top white bevel & bottom dark chamfer
+            var bevelTop = new Border
+            {
+                CornerRadius = new CornerRadius(20),
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0xEE, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1.5, 2, 0.8, 0),
+                IsHitTestVisible = false
+            };
+            var bevelBot = new Border
+            {
+                CornerRadius = new CornerRadius(20),
+                BorderBrush = TitaniumPalette.Hex("#AAABA8"),
+                BorderThickness = new Thickness(0, 0, 1.5, 4),
+                IsHitTestVisible = false
+            };
+            var bevelBotLine = new Border
+            {
+                CornerRadius = new CornerRadius(19),
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0xD0, 0xF6, 0xF6, 0xF2)),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Margin = new Thickness(0, 0, 0, 4),
+                IsHitTestVisible = false
+            };
+            chassisLayers.Children.Add(bevelBot);
+            chassisLayers.Children.Add(bevelBotLine);
+            chassisLayers.Children.Add(bevelTop);
+
+            // Layer 2: Main interactive panel (gets BlurEffect ONLY while an overlay sheet is open)
+            _overlayBlur = new BlurEffect { Radius = 0, KernelType = KernelType.Gaussian, RenderingBias = RenderingBias.Performance };
+            _mainPanelGrid = new Grid { Effect = _overlayBlur };
+            _mainPanelGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(88) }); // Header
+            _mainPanelGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Body
+            _mainPanelGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(105) }); // Footer
+
+            _headerGrid = BuildHeader();
+            Grid.SetRow(_headerGrid, 0);
+            _mainPanelGrid.Children.Add(_headerGrid);
+
+            _machGrid = BuildMachBody();
+            Grid.SetRow(_machGrid, 1);
+            _mainPanelGrid.Children.Add(_machGrid);
+
+            _footerBorder = BuildFooter();
+            Grid.SetRow(_footerBorder, 2);
+            _mainPanelGrid.Children.Add(_footerBorder);
+
+            chassisLayers.Children.Add(_mainPanelGrid);
+
+            // Layer 3: In-window Modal Overlay Veil + Sheet
+            _overlayVeil = BuildOverlayLayer();
+            chassisLayers.Children.Add(_overlayVeil);
+
+            // Layer 4: Resize Grips along edges & corners
+            chassisLayers.Children.Add(BuildResizeGrips());
+
+            _chassisBorder.Child = chassisLayers;
+            outerHost.Children.Add(_chassisBorder);
+            Content = outerHost;
+
+            BuildToolsSheetContent();
+            BuildLogsSheetContent();
+
+            // Initialize knob from saved user settings (never reset saved ratio)
+            float savedRatio = _settings.GetEffectiveQualityRatio();
+            int savedStep = RatioToStep(savedRatio);
+            _knob.SetStep(savedStep, false, false);
+            UpdateLcdResolutionReadout(savedStep);
+            UpdateModelButtonsVisual(_settings.GetEffectiveModelMode());
+            UpdateGuardBadgeCount();
+        }
+
+        private Grid BuildHeader()
+        {
+            var g = new Grid
+            {
+                Margin = new Thickness(40, 4, 40, 0),
+                Background = Brushes.Transparent
+            };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Brand + version + utility chips
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); // Vents
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Window controls
+
+            g.MouseLeftButtonDown += (s, e) =>
+            {
+                if (e.ButtonState == MouseButtonState.Pressed && e.ClickCount == 1)
+                {
+                    if (!IsInteractiveHeaderControl(e.OriginalSource as DependencyObject))
+                    {
+                        try { DragMove(); } catch { }
+                    }
+                }
+            };
+
+            // Left: Brand + Version + Compact Chips
+            var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var logo = TitaniumUiFactory.CreateBrandLogo(30, 30);
+            logo.Margin = new Thickness(0, 0, 9, 0);
+            logo.VerticalAlignment = VerticalAlignment.Center;
+            left.Children.Add(logo);
+
+            var brandText = new TextBlock
+            {
+                Text = "NovaFSR",
+                FontFamily = new FontFamily("Arial, Segoe UI"),
+                FontSize = 27,
+                FontWeight = FontWeights.Bold,
+                Foreground = TitaniumPalette.Ink,
+                VerticalAlignment = VerticalAlignment.Center,
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.White,
+                    Opacity = 0.9,
+                    ShadowDepth = 1.0,
+                    BlurRadius = 0.4,
+                    Direction = 270
+                }
+            };
+            left.Children.Add(brandText);
+
+            _btnVersionChip = TitaniumUiFactory.CreateRecessedHeaderChip("v" + DriverEngine.AppVersion, "检查更新");
+            _btnVersionChip.Margin = new Thickness(14, 1, 0, 0);
+            _btnVersionChip.Click += async (s, e) => await CheckAndShowUpdateAsync(silent: false);
+            left.Children.Add(_btnVersionChip);
+
+            _headerChipsPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 1, 0, 0) };
+            _btnToolsChip = TitaniumUiFactory.CreateRecessedHeaderChip("工具", "硬件与工具（显卡切换、缓存、水印、RX 560 伪装、游戏扫描）");
+            _btnToolsChip.Margin = new Thickness(0, 0, 6, 0);
+            _btnToolsChip.Click += (s, e) => OpenToolsSheet();
+
+            _btnLogsChip = TitaniumUiFactory.CreateRecessedHeaderChip("日志", "运行日志与诊断信息");
+            _btnLogsChip.Click += (s, e) => OpenLogsSheet();
+
+            _headerChipsPanel.Children.Add(_btnToolsChip);
+            _headerChipsPanel.Children.Add(_btnLogsChip);
+            left.Children.Add(_headerChipsPanel);
+
+            Grid.SetColumn(left, 0);
+            g.Children.Add(left);
+
+            // Center: 21x4 recessed vent hole matrix
+            _ventGrid = new Border
+            {
+                Width = 189,
+                Height = 36,
+                Background = TitaniumTextures.GetVentTileBrush(),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                Margin = new Thickness(12, 0, 12, 0)
+            };
+            Grid.SetColumn(_ventGrid, 1);
+            g.Children.Add(_ventGrid);
+
+            // Right: Recessed twin window control well
+            _winKeyWell = new Border
+            {
+                CornerRadius = new CornerRadius(13),
+                Padding = new Thickness(4, 4, 4, 5),
+                Background = TitaniumPalette.Grad("#8C8E89", "#ADAFAB", 0, 0, 0, 1),
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var winWellInner = new StackPanel { Orientation = Orientation.Horizontal };
+            _btnMinimize = TitaniumUiFactory.CreateWindowKeyButton("M4,12 L20,12", false, "最小化");
+            _btnMinimize.Margin = new Thickness(0, 0, 6, 0);
+            _btnMinimize.Click += (s, e) => { WindowState = WindowState.Minimized; };
+
+            _btnClose = TitaniumUiFactory.CreateWindowKeyButton("M5.5,5.5 L18.5,18.5 M18.5,5.5 L5.5,18.5", true, "关闭");
+            _btnClose.Click += (s, e) => { Close(); };
+
+            winWellInner.Children.Add(_btnMinimize);
+            winWellInner.Children.Add(_btnClose);
+            _winKeyWell.Child = winWellInner;
+            Grid.SetColumn(_winKeyWell, 2);
+            g.Children.Add(_winKeyWell);
+
             return g;
         }
 
-        private void OnSourceInitialized(object sender, EventArgs e)
+        private static bool IsInteractiveHeaderControl(DependencyObject source)
         {
-            IntPtr hwnd = new WindowInteropHelper(this).Handle;
-            NativeWin32.ApplySteamDarkWindowStyle(hwnd);
+            var cur = source;
+            while (cur != null)
+            {
+                if (cur is ButtonBase || cur is ComboBox || cur is TextBox) return true;
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+            return false;
         }
 
-        // ==================== Build Steam-Style Modern Dark UI ====================
-        private void BuildUi()
+        private Grid BuildMachBody()
         {
-            var root = new Grid();
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Top Header
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Body
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Footer
+            var g = new Grid { Margin = new Thickness(40, 6, 40, 14) };
+            _colLeft = new ColumnDefinition { Width = new GridLength(53, GridUnitType.Star) };
+            _colRight = new ColumnDefinition { Width = new GridLength(47, GridUnitType.Star) };
+            g.ColumnDefinitions.Add(_colLeft);
+            g.ColumnDefinitions.Add(_colRight);
 
-            // 1. Top Steam Header Bar
-            var headerBorder = new Border
+            // LEFT BANK: Amber LCD + Model engraved line + 3 physical model buttons
+            _leftBank = new StackPanel
             {
-                Background = _headerGrad,
-                BorderBrush = _borderAccent,
-                BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(22, 12, 22, 12)
-            };
-            var headerGrid = new Grid();
-            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var brandStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            brandStack.Children.Add(CreateBrandLogoMark());
-            brandStack.Children.Add(new TextBlock
-            {
-                Text = "NovaFSR",
-                FontSize = 20,
-                FontWeight = FontWeights.Bold,
-                Foreground = _textPrimary,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(10, 0, 0, 0)
-            });
-            brandStack.Children.Add(new Border
+                Margin = new Thickness(0, 0, 22, 0)
+            };
+
+            _lcdOuter = BuildAmberLcd();
+            _leftBank.Children.Add(_lcdOuter);
+
+            // Engraved divider: "升频模型 ───────── FSR 4.1.2"
+            var div = new Grid { Margin = new Thickness(0, 34, 0, 14) };
+            div.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            div.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            div.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var divLabel = new TextBlock
             {
-                Background = _bgInner,
-                BorderBrush = _borderHair,
+                Text = "升频模型",
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.InkSoft,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0),
+                Effect = new DropShadowEffect { Color = Colors.White, Opacity = 0.85, ShadowDepth = 1, BlurRadius = 0.4, Direction = 270 }
+            };
+            var divLineHost = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            divLineHost.Children.Add(new Border { Height = 1, Background = TitaniumPalette.EngravedLine });
+            divLineHost.Children.Add(new Border { Height = 1, Background = TitaniumPalette.Freeze(Color.FromArgb(0xBB, 0xFF, 0xFF, 0xFF)) });
+
+            var divVer = new TextBlock
+            {
+                Text = "FSR 4.1.2",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.LabelGray,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0),
+                Effect = new DropShadowEffect { Color = Colors.White, Opacity = 0.85, ShadowDepth = 1, BlurRadius = 0.4, Direction = 270 }
+            };
+            Grid.SetColumn(divLineHost, 1);
+            Grid.SetColumn(divVer, 2);
+            div.Children.Add(divLabel);
+            div.Children.Add(divLineHost);
+            div.Children.Add(divVer);
+            _leftBank.Children.Add(div);
+
+            // 3 equal physical model keys
+            var keyRow = new Grid();
+            keyRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            keyRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            keyRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            keyRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            keyRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _btnModelDefault = TitaniumUiFactory.CreateModelKeyButton("原版", out _ledModelDefault, out _txtModelDefault);
+            _btnModelDefault.ToolTip = "AMD 官方完整版 FSR 4.1.2 原版模型（需驱动 26.10.1+）";
+            _btnModelDefault.Click += (s, e) => OnModelButtonClicked(Fsr4ModelMode.Default);
+            Grid.SetColumn(_btnModelDefault, 0);
+
+            _btnModelExact = TitaniumUiFactory.CreateModelKeyButton("Exact", out _ledModelExact, out _txtModelExact);
+            _btnModelExact.ToolTip = "Cyboman Exact 无损画质提帧（RX 6000 / 7000 / 9000）";
+            _btnModelExact.Click += (s, e) => OnModelButtonClicked(Fsr4ModelMode.CybomanExact);
+            Grid.SetColumn(_btnModelExact, 2);
+
+            _btnModelLite = TitaniumUiFactory.CreateModelKeyButton("Lite", out _ledModelLite, out _txtModelLite);
+            _btnModelLite.ToolTip = "FSR 4.1.2 Lite 高性能模型（仅对 RX 6000 / 7000 有效，RX 9000 不推荐）";
+            _btnModelLite.Click += (s, e) => OnModelButtonClicked(Fsr4ModelMode.Lite);
+            Grid.SetColumn(_btnModelLite, 4);
+
+            keyRow.Children.Add(_btnModelDefault);
+            keyRow.Children.Add(_btnModelExact);
+            keyRow.Children.Add(_btnModelLite);
+            _leftBank.Children.Add(keyRow);
+
+            Grid.SetColumn(_leftBank, 0);
+            g.Children.Add(_leftBank);
+
+            // RIGHT BANK: Precision Titanium Knob Dial
+            _knob = new TitaniumKnobControl
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                MaxWidth = 408,
+                MaxHeight = 408,
+                Margin = new Thickness(12, -16, 0, -4)
+            };
+            _knob.StepChanged += OnKnobStepChanged;
+            _knob.LockedInteractionAttempted += () => OpenLockedSheet();
+            Grid.SetColumn(_knob, 1);
+            g.Children.Add(_knob);
+
+            return g;
+        }
+
+        private Border BuildAmberLcd()
+        {
+            // Outer machined recessed bezel ring
+            var ring = new Border
+            {
+                CornerRadius = new CornerRadius(17),
+                BorderBrush = TitaniumPalette.Hex("#8D908B"),
+                BorderThickness = new Thickness(1, 2, 1, 1),
+                Background = TitaniumPalette.Hex("#070806"),
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.White,
+                    Opacity = 0.9,
+                    ShadowDepth = 2.0,
+                    BlurRadius = 1.0,
+                    Direction = 270
+                }
+            };
+
+            _lcdBezel = new Border
+            {
+                CornerRadius = new CornerRadius(15),
+                BorderBrush = TitaniumPalette.Hex("#22231F"),
+                BorderThickness = new Thickness(6),
+                Background = TitaniumPalette.LcdBgBrush(),
+                ClipToBounds = true
+            };
+
+            var layers = new Grid();
+
+            // Subtle amber dot matrix overlay
+            layers.Children.Add(new Rectangle
+            {
+                Fill = TitaniumTextures.GetLcdDotGridBrush(),
+                IsHitTestVisible = false
+            });
+
+            // Diagonal glass reflection sheen
+            var sheenGeom = new PathGeometry();
+            var fig = new PathFigure { StartPoint = new Point(0, 0), IsClosed = true };
+            fig.Segments.Add(new LineSegment(new Point(0.46, 0), false));
+            fig.Segments.Add(new LineSegment(new Point(0.18, 1), false));
+            fig.Segments.Add(new LineSegment(new Point(0, 1), false));
+            sheenGeom.Figures.Add(fig);
+            var sheenRect = new Border
+            {
+                IsHitTestVisible = false,
+                Background = new LinearGradientBrush(
+                    Color.FromArgb(0x0E, 0xFF, 0xFF, 0xFF),
+                    Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF),
+                    new Point(0, 0), new Point(0.45, 0.72)),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Width = 175,
+                RenderTransform = new SkewTransform(-22, 0),
+                Margin = new Thickness(-32, 0, 0, 0)
+            };
+            layers.Children.Add(sheenRect);
+
+            // Inner recessed shadow vignette
+            layers.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x95, 0x00, 0x00, 0x00)),
+                BorderThickness = new Thickness(0, 2.5, 0, 0),
+                IsHitTestVisible = false
+            });
+
+            // Actual LCD Typography
+            var content = new StackPanel { Margin = new Thickness(24, 21, 24, 21) };
+
+            // Top row: status dot + text | DRV version
+            var topRow = new Grid();
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var stateSp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _lcdStateDot = new Ellipse
+            {
+                Width = 7,
+                Height = 7,
+                Fill = TitaniumPalette.LcdAmber,
+                Margin = new Thickness(0, 0, 9, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0xB8, 0x60), ShadowDepth = 0, BlurRadius = 7, Opacity = 0.9 }
+            };
+            _lcdStateText = new TextBlock
+            {
+                Text = "正在检测驱动...",
+                FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
+                FontSize = 13,
+                Foreground = TitaniumPalette.LcdAmber,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            stateSp.Children.Add(_lcdStateDot);
+            stateSp.Children.Add(_lcdStateText);
+            topRow.Children.Add(stateSp);
+
+            _lcdDriverText = new TextBlock
+            {
+                Text = "DRV --",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 13,
+                Foreground = TitaniumPalette.LcdAmber,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(_lcdDriverText, 1);
+            topRow.Children.Add(_lcdDriverText);
+            content.Children.Add(topRow);
+
+            // Middle row: GPU name + optional spoof tag + multi-GPU switch button
+            var midRow = new Grid { Margin = new Thickness(0, 17, 0, 23) };
+            midRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            midRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var nameVb = new Viewbox
+            {
+                Stretch = Stretch.Uniform,
+                StretchDirection = StretchDirection.DownOnly,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                MaxHeight = 40
+            };
+            _lcdDeviceName = new TextBlock
+            {
+                Text = "AMD Radeon --",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
+                FontSize = 30.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.LcdAmberStrong,
+                Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0x90, 0x1D), ShadowDepth = 0, BlurRadius = 10, Opacity = 0.34 }
+            };
+            nameVb.Child = _lcdDeviceName;
+            midRow.Children.Add(nameVb);
+
+            var rightBadges = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+            _lcdSpoofTag = new Border
+            {
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x88, 0xFF, 0xB8, 0x60)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(3),
-                Padding = new Thickness(6, 1, 6, 1),
-                Margin = new Thickness(10, 1, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(4, 0, 4, 0),
+                Margin = new Thickness(0, 0, 6, 0),
+                Visibility = Visibility.Collapsed,
                 Child = new TextBlock
                 {
-                    Text = "v" + DriverEngine.AppVersion,
-                    FontSize = 11,
-                    Foreground = _cyanFg,
-                    FontWeight = FontWeights.SemiBold
+                    Text = "RX560",
+                    FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                    FontSize = 9.5,
+                    Foreground = TitaniumPalette.LcdAmberDim
                 }
-            });
-            brandStack.Children.Add(new TextBlock
+            };
+            _lcdGpuCycleBtn = new Button
             {
-                Text = "by " + DriverEngine.AuthorName,
+                Content = "▾",
+                Width = 22,
+                Height = 22,
+                Cursor = Cursors.Hand,
+                Foreground = TitaniumPalette.LcdAmber,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                FontSize = 13,
+                ToolTip = "切换 AMD 显卡",
+                Visibility = Visibility.Collapsed
+            };
+            _lcdGpuCycleBtn.Click += async (s, e) => await CycleNextGpuAsync();
+            rightBadges.Children.Add(_lcdSpoofTag);
+            rightBadges.Children.Add(_lcdGpuCycleBtn);
+            Grid.SetColumn(rightBadges, 1);
+            midRow.Children.Add(rightBadges);
+            content.Children.Add(midRow);
+
+            // Dashed separator
+            var dashLine = new Line
+            {
+                X1 = 0, Y1 = 0, X2 = 1, Y2 = 0,
+                Stretch = Stretch.Fill,
+                Stroke = TitaniumPalette.Freeze(Color.FromArgb(0x52, 0xFF, 0xBD, 0x5C)),
+                StrokeThickness = 1,
+                StrokeDashArray = new DoubleCollection(new double[] { 3, 3 }),
+                Margin = new Thickness(0, 0, 0, 15)
+            };
+            content.Children.Add(dashLine);
+
+            // Bottom row: Internal res -> Arrows -> Output res
+            var outRow = new Grid();
+            outRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            outRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            outRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var internalSp = new StackPanel();
+            internalSp.Children.Add(new TextBlock
+            {
+                Text = "内部渲染",
+                FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
                 FontSize = 12,
-                Foreground = _textSecondary,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(10, 2, 0, 0)
+                Foreground = TitaniumPalette.LcdAmberDim,
+                Margin = new Thickness(0, 0, 0, 3)
             });
-            headerGrid.Children.Add(brandStack);
+            var intVb = new Viewbox
+            {
+                Stretch = Stretch.Uniform,
+                StretchDirection = StretchDirection.DownOnly,
+                HorizontalAlignment = HorizontalAlignment.Left
+            };
+            _lcdInternalRes = new TextBlock
+            {
+                Text = "1707×960",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 23,
+                Foreground = TitaniumPalette.LcdAmber,
+                Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0x90, 0x1D), ShadowDepth = 0, BlurRadius = 9, Opacity = 0.30 }
+            };
+            intVb.Child = _lcdInternalRes;
+            internalSp.Children.Add(intVb);
+            outRow.Children.Add(internalSp);
 
-            var navBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var btnRefresh = CreateSubtleButton("刷新状态", 76, 30);
-            btnRefresh.Margin = new Thickness(0, 0, 6, 0);
-            btnRefresh.Click += async (s, e) => await RefreshAllAsync();
+            _lcdFlowArrows = TitaniumUiFactory.CreateFlowArrows(34);
+            var arrowHost = new Border { Child = _lcdFlowArrows, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 12, 8, 0) };
+            Grid.SetColumn(arrowHost, 1);
+            outRow.Children.Add(arrowHost);
 
-            var btnBackups = CreateSubtleButton("备份目录", 76, 30);
-            btnBackups.Margin = new Thickness(0, 0, 6, 0);
+            _lcdOutputCycleBtn = new Button
+            {
+                Cursor = Cursors.Hand,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Right,
+                ToolTip = "点击切换预览输出分辨率（默认读取主屏真实分辨率）"
+            };
+            var outputSp = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right };
+            outputSp.Children.Add(new TextBlock
+            {
+                Text = "输出分辨率",
+                FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
+                FontSize = 12,
+                Foreground = TitaniumPalette.LcdAmberDim,
+                Margin = new Thickness(0, 0, 0, 3),
+                HorizontalAlignment = HorizontalAlignment.Left
+            });
+            var outVb = new Viewbox
+            {
+                Stretch = Stretch.Uniform,
+                StretchDirection = StretchDirection.DownOnly,
+                HorizontalAlignment = HorizontalAlignment.Left
+            };
+            _lcdOutputRes = new TextBlock
+            {
+                Text = "2560×1440",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 23,
+                Foreground = TitaniumPalette.LcdAmber,
+                Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0x90, 0x1D), ShadowDepth = 0, BlurRadius = 9, Opacity = 0.30 }
+            };
+            outVb.Child = _lcdOutputRes;
+            outputSp.Children.Add(outVb);
+            _lcdOutputCycleBtn.Content = outputSp;
+            var plainTpl = new ControlTemplate(typeof(Button));
+            plainTpl.VisualTree = new FrameworkElementFactory(typeof(ContentPresenter));
+            _lcdOutputCycleBtn.Template = plainTpl;
+            _lcdOutputCycleBtn.Click += (s, e) => CycleOutputResolutionPreset();
+            Grid.SetColumn(_lcdOutputCycleBtn, 2);
+            outRow.Children.Add(_lcdOutputCycleBtn);
+
+            content.Children.Add(outRow);
+            layers.Children.Add(content);
+
+            _lcdBezel.Child = layers;
+            ring.Child = _lcdBezel;
+            return ring;
+        }
+
+        private Border BuildFooter()
+        {
+            var outer = new Border
+            {
+                BorderBrush = TitaniumPalette.SeamDark,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Background = TitaniumPalette.Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF))
+            };
+
+            var innerSeam = new Border
+            {
+                BorderBrush = TitaniumPalette.SeamLight,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(40, 0, 40, 4)
+            };
+
+            _footerGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
+            _footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Guard button
+            _footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Risk
+            _footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Docs
+            _footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); // Spacer
+            _footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // LED
+            _footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Power button
+
+            // 兼容与恢复 button with recessed badge
+            var guardContent = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var shield = TitaniumUiFactory.CreateVectorIcon("M12,2 C14,3.7 17.2,4.95 20,5.5 L20,11.5 C20,16.9 16.26,19.97 12,21.93 C7.74,19.97 4,16.9 4,11.5 L4,5.5 C6.8,4.95 10,3.7 12,2 Z M8.8,12 L11,14.2 L15.5,9.5", 16, TitaniumPalette.Ink, 1.8);
+            shield.Margin = new Thickness(0, 0, 9, 0);
+            var guardLabel = new TextBlock
+            {
+                Text = "兼容与恢复",
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _txtGuardCount = new TextBlock
+            {
+                Text = "2/2",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Hex("#3B3D39")
+            };
+            var countBadge = new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Background = TitaniumPalette.Freeze(Color.FromArgb(0x14, 0x26, 0x27, 0x22)),
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x28, 0x14, 0x18, 0x13)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                Margin = new Thickness(9, 0, 0, 0),
+                Child = _txtGuardCount
+            };
+            guardContent.Children.Add(shield);
+            guardContent.Children.Add(guardLabel);
+            guardContent.Children.Add(countBadge);
+
+            _btnGuard = TitaniumUiFactory.CreateMechanicalSilverButton(guardContent, 177, 46, 9, 14);
+            _btnGuard.Click += (s, e) => OpenCompatSheet();
+            Grid.SetColumn(_btnGuard, 0);
+            _footerGrid.Children.Add(_btnGuard);
+
+            // Risk link
+            _btnRisk = TitaniumUiFactory.CreateGhostLinkButton(
+                "风险说明",
+                "M12,2.5 A9.5,9.5 0 1 0 12,21.5 A9.5,9.5 0 1 0 12,2.5 Z M9.5,9.4 A2.55,2.55 0 1 1 13.3,11.61 C12.3,12.23 12,12.56 12,13.66 M12,16.7 L12,16.75");
+            _btnRisk.Margin = new Thickness(24, 0, 0, 0);
+            _btnRisk.Click += (s, e) => OpenRiskSheet(false);
+            Grid.SetColumn(_btnRisk, 1);
+            _footerGrid.Children.Add(_btnRisk);
+
+            // Docs link
+            _btnDocs = TitaniumUiFactory.CreateGhostLinkButton(
+                "使用文档",
+                "M6,3 L14.5,3 L19,7.5 L19,21 L6,21 Z M14,3 L14,8 L19,8 M9,12.5 L16,12.5 M9,16 L16,16");
+            _btnDocs.Margin = new Thickness(14, 0, 0, 0);
+            _btnDocs.Click += (s, e) => OpenDocsSheet(0);
+            Grid.SetColumn(_btnDocs, 2);
+            _footerGrid.Children.Add(_btnDocs);
+
+            // Recessed LED status indicator
+            _powerLed = new Border
+            {
+                Width = 9.5,
+                Height = 9.5,
+                CornerRadius = new CornerRadius(5),
+                Background = TitaniumPalette.Hex("#767971"),
+                BorderBrush = TitaniumPalette.Hex("#353632"),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 24, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(_powerLed, 4);
+            _footerGrid.Children.Add(_powerLed);
+
+            // Primary Orange Power Button
+            _btnPower = TitaniumUiFactory.CreateOrangePowerButton(248, 52, out _txtPowerLabel);
+            _btnPower.Click += (s, e) => OnPowerButtonClicked();
+            Grid.SetColumn(_btnPower, 5);
+            _footerGrid.Children.Add(_btnPower);
+
+            innerSeam.Child = _footerGrid;
+            outer.Child = innerSeam;
+            return outer;
+        }
+
+        private Grid BuildOverlayLayer()
+        {
+            var veil = new Grid
+            {
+                Background = TitaniumPalette.Freeze(Color.FromArgb(0x70, 0x05, 0x08, 0x12)),
+                Visibility = Visibility.Collapsed
+            };
+            veil.MouseLeftButtonDown += (s, e) =>
+            {
+                if (ReferenceEquals(e.OriginalSource, veil) && _overlayDismissible)
+                {
+                    CloseOverlaySheet();
+                }
+            };
+
+            _overlaySheet = new Border
+            {
+                Width = 400,
+                MaxHeight = 530,
+                CornerRadius = new CornerRadius(16),
+                BorderBrush = TitaniumPalette.Hex("#D0D0CB"),
+                BorderThickness = new Thickness(1),
+                Background = TitaniumPalette.Grad("#F0F0EC", "#D6D7D3", 0.0, 0.0, 0.65, 1.0),
+                Padding = new Thickness(22, 18, 22, 20),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    Opacity = 0.28,
+                    BlurRadius = 28,
+                    ShadowDepth = 10,
+                    Direction = 270
+                }
+            };
+
+            var sheetGrid = new Grid();
+            sheetGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            sheetGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _overlayTitle = new TextBlock
+            {
+                Text = "面板",
+                FontSize = 17,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            head.Children.Add(_overlayTitle);
+
+            var btnCloseSheet = new Button
+            {
+                Width = 32,
+                Height = 32,
+                Cursor = Cursors.Hand,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                ToolTip = "关闭 (Esc)",
+                Content = TitaniumUiFactory.CreateVectorIcon("M6,6 L18,18 M18,6 L6,18", 16, TitaniumPalette.Ink, 1.9)
+            };
+            var plainTpl = new ControlTemplate(typeof(Button));
+            var bd = new FrameworkElementFactory(typeof(Border));
+            bd.Name = "bd";
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+            bd.AppendChild(cp);
+            plainTpl.VisualTree = bd;
+            var hov = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hov.Setters.Add(new Setter(Border.BackgroundProperty, TitaniumPalette.Freeze(Color.FromArgb(0x18, 0x22, 0x23, 0x20)), "bd"));
+            plainTpl.Triggers.Add(hov);
+            btnCloseSheet.Template = plainTpl;
+            _btnCloseOverlaySheet = btnCloseSheet;
+            btnCloseSheet.Click += (s, e) =>
+            {
+                if (_overlayDismissible) CloseOverlaySheet();
+            };
+            Grid.SetColumn(btnCloseSheet, 1);
+            head.Children.Add(btnCloseSheet);
+
+            Grid.SetRow(head, 0);
+            sheetGrid.Children.Add(head);
+
+            _overlayBody = new ContentControl();
+            Grid.SetRow(_overlayBody, 1);
+            sheetGrid.Children.Add(_overlayBody);
+
+            _overlaySheet.Child = sheetGrid;
+            veil.Children.Add(_overlaySheet);
+            return veil;
+        }
+
+        private Grid BuildResizeGrips()
+        {
+            var g = new Grid { IsHitTestVisible = true };
+            // Bottom-right corner resize grip (subtle, keeps rounded chrome clean)
+            g.Children.Add(MakeEdgeGrip(Cursors.SizeWE, HorizontalAlignment.Left, VerticalAlignment.Stretch, 5, double.NaN, -1, 0));
+            g.Children.Add(MakeEdgeGrip(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 5, double.NaN, 1, 0));
+            g.Children.Add(MakeEdgeGrip(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Top, double.NaN, 5, 0, -1));
+            g.Children.Add(MakeEdgeGrip(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 5, 0, 1));
+            g.Children.Add(MakeEdgeGrip(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 14, 14, 1, 1));
+            return g;
+        }
+
+        private Thumb MakeEdgeGrip(Cursor cursor, HorizontalAlignment ha, VerticalAlignment va, double w, double h, int dxSign, int dySign)
+        {
+            var t = new Thumb
+            {
+                Cursor = cursor,
+                HorizontalAlignment = ha,
+                VerticalAlignment = va,
+                Width = w,
+                Height = h,
+                Opacity = 0,
+                Background = Brushes.Transparent
+            };
+            t.DragDelta += (s, e) =>
+            {
+                if (dxSign > 0)
+                {
+                    Width = Math.Max(MinWidth, Width + e.HorizontalChange);
+                }
+                else if (dxSign < 0)
+                {
+                    double newW = Math.Max(MinWidth, Width - e.HorizontalChange);
+                    double delta = Width - newW;
+                    Left += delta;
+                    Width = newW;
+                }
+                if (dySign > 0)
+                {
+                    Height = Math.Max(MinHeight, Height + e.VerticalChange);
+                }
+                else if (dySign < 0)
+                {
+                    double newH = Math.Max(MinHeight, Height - e.VerticalChange);
+                    double delta = Height - newH;
+                    Top += delta;
+                    Height = newH;
+                }
+            };
+            return t;
+        }
+
+        private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width);
+        }
+
+        private void ApplyResponsiveLayout(double width)
+        {
+            if (_headerGrid == null || _footerGrid == null) return;
+
+            bool compact = width < 800;
+            bool veryNarrow = width < 720;
+
+            double gut = compact ? 22 : 40;
+            _headerGrid.Margin = new Thickness(gut, 4, gut, 0);
+            _machGrid.Margin = new Thickness(gut, 4, gut, 10);
+
+            var innerSeam = _footerBorder.Child as Border;
+            if (innerSeam != null) innerSeam.Padding = new Thickness(gut, 0, gut, 4);
+
+            if (_mainPanelGrid.RowDefinitions.Count == 3)
+            {
+                _mainPanelGrid.RowDefinitions[0].Height = new GridLength(compact ? 74 : 88);
+                _mainPanelGrid.RowDefinitions[2].Height = new GridLength(compact ? 88 : 105);
+            }
+
+            if (_ventGrid != null)
+            {
+                if (veryNarrow)
+                {
+                    _ventGrid.Width = 108;
+                    _ventGrid.Height = 27;
+                }
+                else if (compact)
+                {
+                    _ventGrid.Width = 126;
+                    _ventGrid.Height = 27;
+                }
+                else
+                {
+                    _ventGrid.Width = 189;
+                    _ventGrid.Height = 36;
+                }
+            }
+
+            if (_leftBank != null)
+            {
+                _leftBank.Margin = new Thickness(0, 0, compact ? 12 : 22, 0);
+            }
+
+            if (_btnGuard != null)
+            {
+                _btnGuard.MinWidth = compact ? 150 : 177;
+                _btnGuard.Height = compact ? 42 : 46;
+            }
+            if (_btnDocs != null)
+            {
+                _btnDocs.Margin = new Thickness(compact ? 8 : 14, 0, 0, 0);
+            }
+            if (_btnRisk != null)
+            {
+                _btnRisk.Margin = new Thickness(compact ? 10 : 24, 0, 0, 0);
+            }
+            if (_btnPower != null)
+            {
+                _btnPower.MinWidth = compact ? 188 : 248;
+                _btnPower.Height = compact ? 46 : 52;
+            }
+            if (_powerLed != null)
+            {
+                _powerLed.Visibility = veryNarrow ? Visibility.Collapsed : Visibility.Visible;
+                _powerLed.Margin = new Thickness(0, 0, compact ? 14 : 24, 0);
+            }
+            // Slightly tighter LCD inner padding on compact width
+            var lcdLayers = _lcdBezel != null ? _lcdBezel.Child as Grid : null;
+            if (lcdLayers != null && lcdLayers.Children.Count > 3)
+            {
+                var lcdContent = lcdLayers.Children[3] as StackPanel;
+                if (lcdContent != null) lcdContent.Margin = compact ? new Thickness(16, 17, 16, 17) : new Thickness(24, 21, 24, 21);
+            }
+            if (_lcdFlowArrows != null)
+            {
+                var vbFlow = _lcdFlowArrows as Viewbox;
+                if (vbFlow != null) vbFlow.Width = compact ? 24 : 36;
+            }
+            if (_overlaySheet != null)
+            {
+                _overlaySheet.MaxHeight = Math.Max(380, (ActualHeight > 0 ? ActualHeight : Height) - 68);
+            }
+        }
+
+        // ==================== Overlay Sheet Infrastructure ====================
+        private void ShowOverlaySheet(string kind, string title, UIElement body, double width)
+        {
+            ShowOverlaySheet(kind, title, body, width, true);
+        }
+
+        private void ShowOverlaySheet(string kind, string title, UIElement body, double width, bool dismissible)
+        {
+            if (_overlayVeil.Visibility != Visibility.Visible)
+                _overlayRestoreFocus = Keyboard.FocusedElement as UIElement;
+
+            _activeOverlayKind = kind;
+            _overlayDismissible = dismissible;
+            if (_btnCloseOverlaySheet != null)
+                _btnCloseOverlaySheet.Visibility = dismissible ? Visibility.Visible : Visibility.Collapsed;
+            _overlayTitle.Text = title;
+            _overlaySheet.Width = Math.Min(width, Math.Max(320, (ActualWidth > 0 ? ActualWidth : Width) - 48));
+            _overlayBody.Content = body;
+            _overlayVeil.Visibility = Visibility.Visible;
+            if (_overlayBlur != null) _overlayBlur.Radius = 7;
+        }
+
+        private void CloseOverlaySheet()
+        {
+            _activeOverlayKind = "";
+            _overlayDismissible = true;
+            if (_btnCloseOverlaySheet != null)
+                _btnCloseOverlaySheet.Visibility = Visibility.Visible;
+            _overlayVeil.Visibility = Visibility.Collapsed;
+            _overlayBody.Content = null;
+            if (_overlayBlur != null) _overlayBlur.Radius = 0;
+            if (_overlayRestoreFocus != null)
+            {
+                try { _overlayRestoreFocus.Focus(); } catch { }
+                _overlayRestoreFocus = null;
+            }
+        }
+
+        private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape && _overlayDismissible && _overlayVeil != null && _overlayVeil.Visibility == Visibility.Visible)
+            {
+                CloseOverlaySheet();
+                e.Handled = true;
+            }
+        }
+
+        // ==================== Sheet 1: 兼容与恢复 ====================
+        private void OpenCompatSheet()
+        {
+            var sp = new StackPanel();
+            bool safeVal = _isPreviewSnapshotMode ? _snapSafe : _settings.EnableDeltaForceCrashFix;
+            bool recVal = _isPreviewSnapshotMode ? _snapRecover : _settings.EnableBootSelfHeal;
+
+            sp.Children.Add(CreateCompatRow("《三角洲行动》防闪退修复", safeVal, isChecked =>
+            {
+                if (_isPreviewSnapshotMode) { _snapSafe = isChecked; }
+                else { _settings.EnableDeltaForceCrashFix = isChecked; DriverEngine.SaveSettings(_settings); }
+                UpdateGuardBadgeCount();
+                UpdateDashboardUi();
+            }));
+
+            sp.Children.Add(CreateCompatRow("异常重启后自动恢复原版驱动", recVal, isChecked =>
+            {
+                if (_isPreviewSnapshotMode) { _snapRecover = isChecked; }
+                else { _settings.EnableBootSelfHeal = isChecked; DriverEngine.SaveSettings(_settings); }
+                UpdateGuardBadgeCount();
+                UpdateDashboardUi();
+            }));
+
+            // Surface recovery state notice cleanly inside Compatibility sheet when needed
+            var state = DriverEngine.LoadState();
+            if (!_isPreviewSnapshotMode && _selectedGpu != null && _selectedGpu.Scan != null)
+            {
+                bool isPatched = (_selectedGpu.Scan.State == PatchScanState.Patched);
+                bool hasPending = (state != null && state.PendingRecovery);
+                if (isPatched && !_hasRecoverableBackup)
+                {
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = "提示：当前驱动处于补丁态但未自动找到原版备份，恢复时可手动选择备份 DLL 或重装官方驱动。",
+                        FontSize = 12,
+                        Foreground = TitaniumPalette.PopOrangeDark,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 12, 0, 0)
+                    });
+                }
+                else if (hasPending && !isPatched)
+                {
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = "提示：检测到官方驱动已恢复原版，点击主按钮可清理残留守护状态。",
+                        FontSize = 12,
+                        Foreground = TitaniumPalette.Muted,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 12, 0, 0)
+                    });
+                }
+            }
+
+            var riskBtn = new Button
+            {
+                Content = new TextBlock
+                {
+                    Text = "查看风险说明",
+                    FontSize = 12.5,
+                    Foreground = TitaniumPalette.Muted,
+                    TextDecorations = TextDecorations.Underline
+                },
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 14, 0, 0),
+                Cursor = Cursors.Hand,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0)
+            };
+            var plain = new ControlTemplate(typeof(Button));
+            plain.VisualTree = new FrameworkElementFactory(typeof(ContentPresenter));
+            riskBtn.Template = plain;
+            riskBtn.Click += (s, e) => OpenRiskSheet(false);
+            sp.Children.Add(riskBtn);
+
+            ShowOverlaySheet("compat", "兼容与恢复", sp, 396);
+        }
+
+        private Border CreateCompatRow(string title, bool isChecked, Action<bool> onChanged)
+        {
+            var bd = new Border
+            {
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x36, 0x88, 0x88, 0x88)),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(0, 13, 0, 13)
+            };
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            g.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 14,
+                Foreground = TitaniumPalette.Ink,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 14, 0)
+            });
+
+            var cb = TitaniumUiFactory.CreateOrangeCheckBox(isChecked);
+            cb.Checked += (s, e) => onChanged(true);
+            cb.Unchecked += (s, e) => onChanged(false);
+            Grid.SetColumn(cb, 1);
+            g.Children.Add(cb);
+            bd.Child = g;
+            return bd;
+        }
+
+        // ==================== Sheet 2: 风险说明 ====================
+        private void OpenRiskSheet(bool requireExitIfDeclined)
+        {
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text =
+                    "启用期间驱动数字签名会临时失效，联网反作弊游戏并非零风险；游玩结束后请及时恢复原版驱动。\n\n" +
+                    "NovaFSR 基于 GPL-3.0 完全免费开源（作者：时一Five），从未收费售卖。如花钱购买请立即申请退款并举报倒卖商。",
+                FontSize = 13.5,
+                LineHeight = 22,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 14)
+            });
+
+            var qqBtn = TitaniumUiFactory.CreateMechanicalSilverButton("复制交流 QQ 群：1132943188", 0, 36, 7, 12.5);
+            qqBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            qqBtn.Margin = new Thickness(0, 0, 0, 12);
+            qqBtn.Click += async (s, e) =>
+            {
+                if (TryCopyToClipboard("1132943188"))
+                {
+                    qqBtn.Content = "已复制群号：1132943188 ✓";
+                    Log("已复制交流 QQ 群号：1132943188");
+                    await Task.Delay(1400);
+                    qqBtn.Content = "复制交流 QQ 群：1132943188";
+                }
+            };
+            sp.Children.Add(qqBtn);
+
+            if (requireExitIfDeclined)
+            {
+                var agreeRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 14) };
+                var cb = TitaniumUiFactory.CreateOrangeCheckBox(_settings.RiskAcknowledged);
+                cb.Margin = new Thickness(0, 0, 10, 0);
+                agreeRow.Children.Add(cb);
+                agreeRow.Children.Add(new TextBlock
+                {
+                    Text = "我已了解风险，自愿承担使用后果",
+                    FontSize = 13,
+                    Foreground = TitaniumPalette.Ink,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                sp.Children.Add(agreeRow);
+
+                var btnRow = new Grid();
+                btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+                btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
+
+                var btnExit = TitaniumUiFactory.CreateMechanicalSilverButton("退出软件", 0, 42, 7, 13.5);
+                btnExit.Click += (s, e) => { Close(); };
+
+                TextBlock okLbl;
+                var btnOk = CreateSheetPrimaryOrangeButton("同意并继续", 42, out okLbl);
+                btnOk.IsEnabled = cb.IsChecked == true;
+                cb.Checked += (s, e) => btnOk.IsEnabled = true;
+                cb.Unchecked += (s, e) => btnOk.IsEnabled = false;
+                btnOk.Click += (s, e) =>
+                {
+                    _settings.RiskAcknowledged = true;
+                    DriverEngine.SaveSettings(_settings);
+                    CloseOverlaySheet();
+                };
+                Grid.SetColumn(btnOk, 2);
+                btnRow.Children.Add(btnExit);
+                btnRow.Children.Add(btnOk);
+                sp.Children.Add(btnRow);
+            }
+            else
+            {
+                TextBlock lbl;
+                var btnOk = CreateSheetPrimaryOrangeButton("知道了", 44, out lbl);
+                btnOk.Click += (s, e) =>
+                {
+                    if (!_isPreviewSnapshotMode && !_settings.RiskAcknowledged)
+                    {
+                        _settings.RiskAcknowledged = true;
+                        DriverEngine.SaveSettings(_settings);
+                    }
+                    CloseOverlaySheet();
+                };
+                sp.Children.Add(btnOk);
+            }
+
+            ShowOverlaySheet("risk", "启用风险", sp, 408, !requireExitIfDeclined);
+        }
+
+        // ==================== Sheet 3: 启用 / 恢复 确认 & 运行锁定 ====================
+        private void OpenApplyConfirmSheet()
+        {
+            Fsr4ModelMode mode = _isPreviewSnapshotMode ? _snapModel : _settings.GetEffectiveModelMode();
+            float ratio = _knob.Ratio;
+            string modeShort = GetShortModelLabel(mode);
+            bool crashFix = _isPreviewSnapshotMode ? _snapSafe : _settings.EnableDeltaForceCrashFix;
+            bool bootHeal = _isPreviewSnapshotMode ? _snapRecover : _settings.EnableBootSelfHeal;
+
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text = string.Format("{0} · {1:0.0}×。防闪退：{2}，自愈：{3}。\n启用期间驱动签名会临时失效，联网游戏可能触发反作弊机制。游戏结束后请恢复原版驱动。",
+                    modeShort, ratio, crashFix ? "开" : "关", bootHeal ? "开" : "关"),
+                FontSize = 13.5,
+                LineHeight = 22,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 18)
+            });
+
+            TextBlock okLbl;
+            var btnApply = CreateSheetPrimaryOrangeButton("确认启用", 44, out okLbl);
+            btnApply.Click += async (s, e) =>
+            {
+                btnApply.IsEnabled = false;
+                CloseOverlaySheet();
+                if (!_isPreviewSnapshotMode)
+                {
+                    if (!_settings.RiskAcknowledged)
+                    {
+                        _settings.RiskAcknowledged = true;
+                        DriverEngine.SaveSettings(_settings);
+                    }
+                    await ExecuteApplyAsync();
+                }
+            };
+            sp.Children.Add(btnApply);
+
+            ShowOverlaySheet("confirm", "应用超分设置", sp, 396);
+        }
+
+        private void OpenRestoreConfirmSheet(bool cleanupOnly)
+        {
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text = cleanupOnly
+                    ? "将清理残留的守护与开机自愈状态，不会改动当前官方驱动文件。"
+                    : "将恢复官方原版 amdxcffx64.dll 驱动，并自动校验 SHA256 与数字签名。",
+                FontSize = 13.5,
+                LineHeight = 22,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 18)
+            });
+
+            TextBlock okLbl;
+            var btnRestore = CreateSheetPrimaryOrangeButton(cleanupOnly ? "确认清理" : "确认恢复", 44, out okLbl);
+            btnRestore.Click += async (s, e) =>
+            {
+                btnRestore.IsEnabled = false;
+                CloseOverlaySheet();
+                if (!_isPreviewSnapshotMode)
+                {
+                    await ExecuteRestoreAsync();
+                }
+            };
+            sp.Children.Add(btnRestore);
+
+            ShowOverlaySheet("restore", cleanupOnly ? "清理保护状态" : "恢复原版驱动", sp, 396);
+        }
+
+        private void OpenLockedSheet()
+        {
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text = "当前驱动已处于补丁态。请先恢复原版驱动，再调整模型或倍率。",
+                FontSize = 13.5,
+                LineHeight = 22,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 18)
+            });
+
+            TextBlock okLbl;
+            var btn = CreateSheetPrimaryOrangeButton("知道了", 42, out okLbl);
+            btn.Click += (s, e) => CloseOverlaySheet();
+            sp.Children.Add(btn);
+
+            ShowOverlaySheet("lock", "设置正在使用中", sp, 380);
+        }
+
+        private Button CreateSheetPrimaryOrangeButton(string text, double height, out TextBlock lbl)
+        {
+            var btn = new Button
+            {
+                Height = height,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Cursor = Cursors.Hand,
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Hex("#1A130D")
+            };
+            lbl = new TextBlock
+            {
+                Text = text,
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Hex("#1A130D"),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            btn.Content = lbl;
+
+            var tpl = new ControlTemplate(typeof(Button));
+            var root = new FrameworkElementFactory(typeof(Grid));
+            root.Name = "root";
+            var rim = new FrameworkElementFactory(typeof(Border));
+            rim.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+            rim.SetValue(Border.BackgroundProperty, TitaniumPalette.Hex("#AD4317"));
+            rim.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 0));
+
+            var cap = new FrameworkElementFactory(typeof(Border));
+            cap.Name = "cap";
+            cap.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+            cap.SetValue(Border.BackgroundProperty, TitaniumPalette.Grad("#FF9656", "#F55B19", 0, 0, 0, 1));
+            cap.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 0, 2));
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+            cap.AppendChild(cp);
+
+            root.AppendChild(rim);
+            root.AppendChild(cap);
+            tpl.VisualTree = root;
+
+            var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, TitaniumPalette.Grad("#FFA268", "#FA6A2A", 0, 0, 0, 1), "cap"));
+            tpl.Triggers.Add(hover);
+
+            var pressed = new Trigger { Property = ButtonBase.IsPressedProperty, Value = true };
+            pressed.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 2, 0, 0), "cap"));
+            tpl.Triggers.Add(pressed);
+
+            var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+            disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "root"));
+            tpl.Triggers.Add(disabled);
+
+            btn.Template = tpl;
+            return btn;
+        }
+
+        // ==================== Sheet 4: 硬件与工具 ====================
+        private void BuildToolsSheetContent()
+        {
+            var host = new StackPanel();
+
+            // GPU select row
+            var gpuRow = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            gpuRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            gpuRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            gpuRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _cmbGpu = TitaniumUiFactory.CreateLightSilverComboBox();
+            _cmbGpu.SelectionChanged += async (s, e) =>
+            {
+                if (_suppressGpuComboEvent || _isPreviewSnapshotMode) return;
+                var g = _cmbGpu.SelectedItem as AmdGpuInfo;
+                if (g != null)
+                {
+                    _selectedGpu = g;
+                    _settings.SelectedPnpDeviceId = g.PnpDeviceId;
+                    DriverEngine.SaveSettings(_settings);
+                    var spoofSt = await Task.Run(() => GpuSpoofEngine.InspectGpu(g));
+                    bool isGPatched = g.Scan != null && g.Scan.State == PatchScanState.Patched;
+                    bool hasBk = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(g));
+                    if (!ReferenceEquals(_selectedGpu, g)) return;
+                    _spoofStatus = spoofSt;
+                    _hasRecoverableBackup = hasBk;
+                    UpdateDashboardUi();
+                    UpdateSpoofUi();
+                }
+            };
+            _btnRefreshEnv = TitaniumUiFactory.CreateMechanicalSilverButton("刷新", 68, 34, 6, 12);
+            _btnRefreshEnv.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await RefreshAllAsync(); };
+            Grid.SetColumn(_btnRefreshEnv, 2);
+            gpuRow.Children.Add(_cmbGpu);
+            gpuRow.Children.Add(_btnRefreshEnv);
+            host.Children.Add(gpuRow);
+
+            // Maintenance rows container
+            var rows = new StackPanel();
+
+            _btnCleanCache = TitaniumUiFactory.CreateMechanicalSilverButton("立即清理", 90, 32, 6, 12);
+            _btnCleanCache.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await CleanShaderCachesAsync(); };
+            rows.Children.Add(CreateToolRow("AMD 着色器缓存", _btnCleanCache, null));
+
+            _txtTdrStatus = new TextBlock { Text = "驱动超时：检测中", FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center };
+            _btnToggleTdr = TitaniumUiFactory.CreateMechanicalSilverButton("放宽至 8s", 90, 32, 6, 12);
+            _btnToggleTdr.Click += (s, e) => { if (!_isPreviewSnapshotMode) ToggleTdrDelay(); };
+            rows.Children.Add(CreateToolRowCustom(_txtTdrStatus, _btnToggleTdr));
+
+            _txtWatermarkStatus = new TextBlock { Text = "超分模型水印：检测中", FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center };
+            _btnToggleWatermark = TitaniumUiFactory.CreateMechanicalSilverButton("开启水印", 90, 32, 6, 12);
+            _btnToggleWatermark.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await ToggleWatermarkAsync(); };
+            rows.Children.Add(CreateToolRowCustom(_txtWatermarkStatus, _btnToggleWatermark));
+
+            _txtWuStatus = new TextBlock { Text = "Win 驱动自动更新：检测中", FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+            _btnToggleWu = TitaniumUiFactory.CreateMechanicalSilverButton("禁止更新", 90, 32, 6, 12);
+            _btnToggleWu.Click += (s, e) => { if (!_isPreviewSnapshotMode) ToggleWuDriverUpdate(); };
+            rows.Children.Add(CreateToolRowCustom(_txtWuStatus, _btnToggleWu));
+
+            // RX 560 spoof row
+            var spoofLeft = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            spoofLeft.Children.Add(new TextBlock { Text = "独显型号伪装（RX 560）", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = TitaniumPalette.Ink });
+            _txtSpoofStatus = new TextBlock { Text = "正在读取独显原型号...", FontSize = 11.5, Foreground = TitaniumPalette.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 8, 0) };
+            spoofLeft.Children.Add(_txtSpoofStatus);
+            var spoofBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _btnSpoofApply = TitaniumUiFactory.CreateMechanicalSilverButton("改为 RX 560", 98, 32, 6, 12);
+            _btnSpoofApply.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await ExecuteApplySpoofAsync(); };
+            _btnSpoofRestore = TitaniumUiFactory.CreateMechanicalSilverButton("还原型号", 90, 32, 6, 12);
+            _btnSpoofRestore.Visibility = Visibility.Collapsed;
+            _btnSpoofRestore.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await ExecuteRestoreSpoofAsync(); };
+            spoofBtns.Children.Add(_btnSpoofApply);
+            spoofBtns.Children.Add(_btnSpoofRestore);
+            rows.Children.Add(CreateToolRowCustom(spoofLeft, spoofBtns));
+
+            host.Children.Add(rows);
+
+            // Game FSR scanner
+            var diagHead = new Grid { Margin = new Thickness(0, 12, 0, 4) };
+            diagHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            diagHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var diagInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            diagInfo.Children.Add(new TextBlock { Text = "游戏 FSR 3.1 签名诊断", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = TitaniumPalette.Ink });
+            _txtDiagHint = new TextBlock { Text = "拖入游戏目录至主窗口，或点击选择。", FontSize = 11.5, Foreground = TitaniumPalette.Muted, Margin = new Thickness(0, 2, 8, 0), TextWrapping = TextWrapping.Wrap };
+            diagInfo.Children.Add(_txtDiagHint);
+            diagHead.Children.Add(diagInfo);
+
+            var btnScan = TitaniumUiFactory.CreateMechanicalSilverButton("选择目录", 90, 32, 6, 12);
+            btnScan.Click += async (s, e) =>
+            {
+                if (_isPreviewSnapshotMode) return;
+                using (var dlg = new Forms.FolderBrowserDialog { Description = "选择游戏安装目录" })
+                {
+                    if (dlg.ShowDialog() == Forms.DialogResult.OK)
+                        await RunGameScanAsync(dlg.SelectedPath);
+                }
+            };
+            Grid.SetColumn(btnScan, 1);
+            diagHead.Children.Add(btnScan);
+            host.Children.Add(diagHead);
+
+            _diagResultPanel = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
+            host.Children.Add(_diagResultPanel);
+
+            _toolsContentHost = host;
+            _toolsScrollViewer = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                MaxHeight = 430,
+                Content = _toolsContentHost
+            };
+        }
+
+        private Border CreateToolRow(string label, UIElement right, string sub)
+        {
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(new TextBlock { Text = label, FontSize = 13, Foreground = TitaniumPalette.Ink });
+            if (!string.IsNullOrEmpty(sub))
+                left.Children.Add(new TextBlock { Text = sub, FontSize = 11, Foreground = TitaniumPalette.Muted });
+            return CreateToolRowCustom(left, right);
+        }
+
+        private Border CreateToolRowCustom(UIElement left, UIElement right)
+        {
+            var bd = new Border
+            {
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x36, 0x88, 0x88, 0x88)),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(0, 9, 0, 9)
+            };
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.Children.Add(left);
+            Grid.SetColumn(right, 1);
+            g.Children.Add(right);
+            bd.Child = g;
+            return bd;
+        }
+
+        private void OpenToolsSheet()
+        {
+            if (_toolsScrollViewer == null) BuildToolsSheetContent();
+            _toolsScrollViewer.ScrollToTop();
+            ShowOverlaySheet("tools", "硬件与工具", _toolsScrollViewer, 540);
+        }
+
+        // ==================== Sheet 5: 运行日志 ====================
+        private void BuildLogsSheetContent()
+        {
+            var g = new Grid { Height = 360 };
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var frame = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderBrush = TitaniumPalette.Hex("#22231F"),
+                BorderThickness = new Thickness(3),
+                Background = TitaniumPalette.LcdBgBrush(),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            _txtLog = new TextBox
+            {
+                IsReadOnly = true,
+                Padding = new Thickness(12, 10, 12, 10),
+                FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
+                FontSize = 11.5,
+                Background = Brushes.Transparent,
+                Foreground = TitaniumPalette.LcdAmberDim,
+                BorderThickness = new Thickness(0),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                TextWrapping = TextWrapping.Wrap,
+                Text = _logBuffer.ToString()
+            };
+            frame.Child = _txtLog;
+            Grid.SetRow(frame, 0);
+            g.Children.Add(frame);
+
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var btnBackups = TitaniumUiFactory.CreateMechanicalSilverButton("备份目录", 86, 32, 6, 12);
+            btnBackups.Margin = new Thickness(0, 0, 8, 0);
             btnBackups.Click += (s, e) =>
             {
                 try
@@ -241,8 +1725,8 @@ namespace NovaFSR
                 catch { }
             };
 
-            var btnShortcut = CreateSubtleButton("桌面快捷方式", 96, 30);
-            btnShortcut.Margin = new Thickness(0, 0, 6, 0);
+            var btnShortcut = TitaniumUiFactory.CreateMechanicalSilverButton("桌面快捷方式", 104, 32, 6, 12);
+            btnShortcut.Margin = new Thickness(0, 0, 8, 0);
             btnShortcut.Click += (s, e) =>
             {
                 string lnkPath, err;
@@ -259,688 +1743,8 @@ namespace NovaFSR
                 }
             };
 
-            _btnCheckUpdate = CreateSubtleButton("检查更新", 82, 30);
-            _btnCheckUpdate.Margin = new Thickness(0, 0, 6, 0);
-            _btnCheckUpdate.Click += async (s, e) => await CheckAndShowUpdateAsync(silent: false);
-
-            var btnDisclaimer = CreateSubtleButton("风险说明", 76, 30);
-            btnDisclaimer.Click += (s, e) => ShowRiskDisclaimerModal(forceChoice: false);
-
-            navBtns.Children.Add(btnRefresh);
-            navBtns.Children.Add(btnBackups);
-            navBtns.Children.Add(btnShortcut);
-            navBtns.Children.Add(_btnCheckUpdate);
-            navBtns.Children.Add(btnDisclaimer);
-            Grid.SetColumn(navBtns, 1);
-            headerGrid.Children.Add(navBtns);
-            headerBorder.Child = headerGrid;
-            Grid.SetRow(headerBorder, 0);
-            root.Children.Add(headerBorder);
-
-            // 2. Scrollable Main Content
-            var scroll = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Padding = new Thickness(22, 16, 22, 16)
-            };
-            var content = new StackPanel();
-
-            // 2.1 Concise Risk Strip
-            var riskStrip = new Border
-            {
-                Background = _amberBg,
-                BorderBrush = BrushHex("#5C4620"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(12, 8, 12, 8),
-                Margin = new Thickness(0, 0, 0, 12)
-            };
-            riskStrip.Child = new TextBlock
-            {
-                Text = "风险提示：启用后驱动签名将临时失效，联网反作弊游戏并非零风险；使用前请关闭驱动自动更新。",
-                FontSize = 12,
-                Foreground = _amberFg,
-                TextWrapping = TextWrapping.Wrap
-            };
-            content.Children.Add(riskStrip);
-
-            // 2.2 Pending Crash Recovery Banner (Hidden unless needed)
-            _recoveryBanner = new Border
-            {
-                Background = _redBg,
-                BorderBrush = _redFg,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(12, 9, 12, 9),
-                Margin = new Thickness(0, 0, 0, 12),
-                Visibility = Visibility.Collapsed
-            };
-            var recGrid = new Grid();
-            recGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            recGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            _recoveryBannerText = new TextBlock
-            {
-                Text = "检测到上次补丁尚未恢复，点击右侧可一键还原官方原版驱动。",
-                FontSize = 12.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _redFg,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 12, 0)
-            };
-            var btnQuickRec = CreateGradientButton("立即恢复原版", 122, 32, _steamGreenGrad, _steamGreenHover);
-            btnQuickRec.Click += async (s, e) => await ExecuteRestoreAsync();
-            Grid.SetColumn(btnQuickRec, 1);
-            recGrid.Children.Add(_recoveryBannerText);
-            recGrid.Children.Add(btnQuickRec);
-            _recoveryBanner.Child = recGrid;
-            content.Children.Add(_recoveryBanner);
-
-            // 2.3 Hero Status & Primary Action Banner (Steam Library Header Style)
-            content.Children.Add(BuildHeroPanel());
-
-            // 2.4 Two-Column Steam Tool Cards
-            var twoCol = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-            twoCol.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            twoCol.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            twoCol.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            var leftCard = BuildAntiCrashCard();
-            Grid.SetColumn(leftCard, 0);
-            twoCol.Children.Add(leftCard);
-
-            var rightCard = BuildGpuAndDiagCard();
-            Grid.SetColumn(rightCard, 2);
-            twoCol.Children.Add(rightCard);
-
-            content.Children.Add(twoCol);
-
-            // 2.45 Compact GPU Model Spoof Strip (RX 560)
-            content.Children.Add(BuildGpuSpoofCard());
-
-            // 2.5 Compact Log Console
-            content.Children.Add(BuildLogCard());
-
-            scroll.Content = content;
-            Grid.SetRow(scroll, 1);
-            root.Children.Add(scroll);
-
-            // 3. Minimal Footer
-            var footer = new Border
-            {
-                Background = _bgInner,
-                BorderBrush = _borderHair,
-                BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(22, 8, 22, 8)
-            };
-            var fGrid = new Grid();
-            fGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            fGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            fGrid.Children.Add(new TextBlock
-            {
-                Text = "NovaFSR v" + DriverEngine.AppVersion + "  ·  作者：" + DriverEngine.AuthorName + "  ·  GPL-3.0 免费开源",
-                FontSize = 11.5,
-                Foreground = _textMuted,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            var fRight = new TextBlock
-            {
-                Text = "本软件完全免费，严禁倒卖！如花钱购买请立即退款 · 仅供学习研究",
-                FontSize = 11.5,
-                Foreground = _amberFg,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            Grid.SetColumn(fRight, 1);
-            fGrid.Children.Add(fRight);
-            footer.Child = fGrid;
-            Grid.SetRow(footer, 2);
-            root.Children.Add(footer);
-
-            Content = root;
-        }
-
-        private UIElement CreateBrandLogoMark()
-        {
-            var container = new Border
-            {
-                Width = 28,
-                Height = 28,
-                CornerRadius = new CornerRadius(6),
-                Background = CreateGrad("#1D3349", "#131C26", 0, 0, 1, 1),
-                BorderBrush = _borderAccent,
-                BorderThickness = new Thickness(1)
-            };
-            var canvas = new Canvas { Width = 26, Height = 26 };
-            // Minimalist geometric prism chevron (clean Steam/hardware aesthetic)
-            var poly = new Polygon
-            {
-                Points = new PointCollection(new[]
-                {
-                    new Point(13, 4),
-                    new Point(21, 14),
-                    new Point(17.5, 14),
-                    new Point(13, 8.8),
-                    new Point(8.5, 14),
-                    new Point(5, 14)
-                }),
-                Fill = CreateGrad("#66C0F4", "#1A9FFF", 0, 0, 1, 1)
-            };
-            var spark = new Polygon
-            {
-                Points = new PointCollection(new[]
-                {
-                    new Point(13, 12.5),
-                    new Point(16.8, 17),
-                    new Point(13, 21.5),
-                    new Point(9.2, 17)
-                }),
-                Fill = BrushHex("#8ED629")
-            };
-            canvas.Children.Add(poly);
-            canvas.Children.Add(spark);
-            container.Child = canvas;
-            return container;
-        }
-
-        private Border BuildHeroPanel()
-        {
-            var hero = new Border
-            {
-                Background = _heroGrad,
-                BorderBrush = _borderAccent,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(20, 18, 20, 18),
-                Margin = new Thickness(0, 0, 0, 12)
-            };
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 18, 0) };
-
-            var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _statusPill = new Border
-            {
-                Background = _greenBg,
-                CornerRadius = new CornerRadius(3),
-                Padding = new Thickness(8, 3, 9, 3),
-                Margin = new Thickness(0, 0, 10, 0)
-            };
-            var pillInner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _statusDot = new Ellipse { Width = 7, Height = 7, Fill = _greenFg, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
-            _statusPillText = new TextBlock { Text = "检测中", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = _greenFg };
-            pillInner.Children.Add(_statusDot);
-            pillInner.Children.Add(_statusPillText);
-            _statusPill.Child = pillInner;
-            statusRow.Children.Add(_statusPill);
-
-            _heroTitle = new TextBlock
-            {
-                Text = "正在读取 AMD 显卡驱动",
-                FontSize = 18,
-                FontWeight = FontWeights.Bold,
-                Foreground = _textPrimary,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            statusRow.Children.Add(_heroTitle);
-            left.Children.Add(statusRow);
-
-            _gpuMetaLine = new TextBlock
-            {
-                FontSize = 12.5,
-                Foreground = _textSecondary,
-                Margin = new Thickness(0, 9, 0, 0),
-                TextWrapping = TextWrapping.Wrap
-            };
-            _dllMetaLine = new TextBlock
-            {
-                FontSize = 12,
-                Foreground = _textMuted,
-                Margin = new Thickness(0, 3, 0, 0),
-                TextWrapping = TextWrapping.Wrap
-            };
-            left.Children.Add(_gpuMetaLine);
-            left.Children.Add(_dllMetaLine);
-
-            grid.Children.Add(left);
-
-            var right = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
-            _btnApplyPatch = CreateGradientButton("启用 FSR 4 补丁", 174, 42, _steamBlueGrad, _steamBlueHover);
-            _btnApplyPatch.FontSize = 14;
-            _btnApplyPatch.FontWeight = FontWeights.SemiBold;
-            _btnApplyPatch.Click += async (s, e) => await ExecuteApplyAsync();
-
-            _btnRestorePatch = CreateGradientButton("恢复原版驱动", 174, 42, _steamGreenGrad, _steamGreenHover);
-            _btnRestorePatch.FontSize = 14;
-            _btnRestorePatch.FontWeight = FontWeights.SemiBold;
-            _btnRestorePatch.Visibility = Visibility.Collapsed;
-            _btnRestorePatch.Click += async (s, e) => await ExecuteRestoreAsync();
-
-            _bootStateCaption = new TextBlock
-            {
-                Text = "重启自愈保护：待命",
-                FontSize = 11,
-                Foreground = _textSecondary,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 7, 0, 0)
-            };
-
-            right.Children.Add(_btnApplyPatch);
-            right.Children.Add(_btnRestorePatch);
-            right.Children.Add(_bootStateCaption);
-            Grid.SetColumn(right, 1);
-            grid.Children.Add(right);
-
-            hero.Child = grid;
-            return hero;
-        }
-
-        private Border BuildAntiCrashCard()
-        {
-            var card = CreateSteamCard();
-            var sp = new StackPanel();
-            sp.Children.Add(CreateCardTitle("补丁选项与防闪退", "模型切换、内核防闪退与缓存维护"));
-
-            _chkDeltaForceFix = CreateSteamToggle("三角洲行动防闪退内核修复（推荐）", _settings.EnableDeltaForceCrashFix);
-            _chkDeltaForceFix.Margin = new Thickness(0, 10, 0, 5);
-            _chkDeltaForceFix.Checked += (s, e) => { _settings.EnableDeltaForceCrashFix = true; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
-            _chkDeltaForceFix.Unchecked += (s, e) => { _settings.EnableDeltaForceCrashFix = false; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
-            sp.Children.Add(_chkDeltaForceFix);
-
-            _chkQualityNativeAa = CreateSteamToggle("质量优先强制 1.0x Native AA（等效 DLAA）", _settings.EnableQualityNativeAa);
-            _chkQualityNativeAa.Margin = new Thickness(0, 2, 0, 5);
-            _chkQualityNativeAa.ToolTip = "P6 补丁：在驱动侧将 FSR「质量优先」默认 1.5x 倍率覆写为 1.0x 原生分辨率（等效 DLAA），完全不动游戏文件。已实测支持《三角洲行动》（水印显示 NATIVE-AA 1.00x），建议进游戏后切一次 FSR 档位确认生效。";
-            _chkQualityNativeAa.Checked += (s, e) => { _settings.EnableQualityNativeAa = true; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
-            _chkQualityNativeAa.Unchecked += (s, e) => { _settings.EnableQualityNativeAa = false; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
-            sp.Children.Add(_chkQualityNativeAa);
-
-            // 3-tier mutually exclusive FSR 4 model selector
-            var modelBox = CreateInnerRow();
-            modelBox.Margin = new Thickness(0, 6, 0, 6);
-            var modelSp = new StackPanel();
-            modelSp.Children.Add(new TextBlock
-            {
-                Text = "FSR 4.1.2 升频模型（需驱动 26.10.1 及以上）",
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _textSecondary,
-                Margin = new Thickness(0, 0, 0, 5)
-            });
-
-            Fsr4ModelMode initMode = _settings.GetEffectiveModelMode();
-            _rbModelDefault = CreateSteamRadio("标准 FSR 4.1.2（原版）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.Default);
-            _rbModelDefault.ToolTip = "保持 AMD 官方驱动内置的完整版 FSR 4.1.2 原版模型（需驱动 26.10.1 及以上）。";
-            _rbModelDefault.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.Default);
-
-            _rbModelCybomanExact = CreateSteamRadio("Cyboman Exact（全系无损画质提帧 · 推荐）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.CybomanExact);
-            _rbModelCybomanExact.Margin = new Thickness(0, 4, 0, 0);
-            _rbModelCybomanExact.ToolTip = "全系独显（RX 6000 / 7000 / 9000）无损画质提帧，与 AMD 官方画质逐字节一致；水印 FSR4-C8-2 / FSR4-C8 / FS4C。";
-            _rbModelCybomanExact.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.CybomanExact);
-
-            _rbModelLite = CreateSteamRadio("FSR 4.1.2 Lite（仅 RX 6000 / 7000 有效 · 极限提帧）", "Fsr4ModelGroup", initMode == Fsr4ModelMode.Lite);
-            _rbModelLite.Margin = new Thickness(0, 4, 0, 0);
-            _rbModelLite.ToolTip = "仅对 RX 6000 / 7000（及部分核显）有效（水印 FSR4L-i8）；RX 9000 原生 FP8 更快更清晰，切 Lite 会变糊且无提帧。";
-            _rbModelLite.Checked += (s, e) => OnModelModeSelected(Fsr4ModelMode.Lite);
-
-            _txtModelHint = new TextBlock
-            {
-                Text = "",
-                FontSize = 11,
-                Foreground = _textSecondary,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(20, 5, 0, 0)
-            };
-
-            modelSp.Children.Add(_rbModelDefault);
-            modelSp.Children.Add(_rbModelCybomanExact);
-            modelSp.Children.Add(_rbModelLite);
-            modelSp.Children.Add(_txtModelHint);
-            modelBox.Child = modelSp;
-            sp.Children.Add(modelBox);
-
-            _chkBootSelfHeal = CreateSteamToggle("黑屏 / 掉驱动重启后自动恢复原版驱动", _settings.EnableBootSelfHeal);
-            _chkBootSelfHeal.Margin = new Thickness(0, 4, 0, 10);
-            _chkBootSelfHeal.Checked += (s, e) => { _settings.EnableBootSelfHeal = true; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
-            _chkBootSelfHeal.Unchecked += (s, e) => { _settings.EnableBootSelfHeal = false; DriverEngine.SaveSettings(_settings); UpdateHeroUi(); };
-            sp.Children.Add(_chkBootSelfHeal);
-
-            // Shader cache action row
-            var cacheBox = CreateInnerRow();
-            var cacheGrid = new Grid();
-            cacheGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            cacheGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            cacheGrid.Children.Add(new TextBlock
-            {
-                Text = "AMD 着色器缓存",
-                FontSize = 12,
-                Foreground = _textPrimary,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            _btnCleanCache = CreateSubtleButton("立即清理", 84, 28);
-            _btnCleanCache.Click += async (s, e) => await CleanShaderCachesAsync();
-            Grid.SetColumn(_btnCleanCache, 1);
-            cacheGrid.Children.Add(_btnCleanCache);
-            cacheBox.Child = cacheGrid;
-            sp.Children.Add(cacheBox);
-
-            // TDR timeout row
-            var tdrBox = CreateInnerRow();
-            tdrBox.Margin = new Thickness(0, 8, 0, 0);
-            var tdrGrid = new Grid();
-            tdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            tdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            _txtTdrStatus = new TextBlock
-            {
-                Text = "驱动超时：检测中",
-                FontSize = 12,
-                Foreground = _textPrimary,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            _btnToggleTdr = CreateSubtleButton("放宽至 8s", 84, 28);
-            _btnToggleTdr.Click += (s, e) => ToggleTdrDelay();
-            Grid.SetColumn(_btnToggleTdr, 1);
-            tdrGrid.Children.Add(_txtTdrStatus);
-            tdrGrid.Children.Add(_btnToggleTdr);
-            tdrBox.Child = tdrGrid;
-            sp.Children.Add(tdrBox);
-
-            // FSR 4 Upscaler Watermark row (MLSR-WATERMARK env var, zero game file modification)
-            var wmBox = CreateInnerRow();
-            wmBox.Margin = new Thickness(0, 8, 0, 0);
-            wmBox.ToolTip = "通过 AMD 驱动内置环境变量 MLSR-WATERMARK 在游戏画面显示当前超分模型（如 FSR4 / FS4C / FSR4-i8-2 / FSR4-C8-2 / FSR4-C8 / FSR4L-i8），不修改游戏文件，重启游戏后生效。";
-            var wmGrid = new Grid();
-            wmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            wmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            _txtWatermarkStatus = new TextBlock
-            {
-                Text = "超分模型水印：检测中",
-                FontSize = 12,
-                Foreground = _textPrimary,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 8, 0)
-            };
-            _btnToggleWatermark = CreateSubtleButton("开启水印", 84, 28);
-            _btnToggleWatermark.Click += async (s, e) => await ToggleWatermarkAsync();
-            Grid.SetColumn(_btnToggleWatermark, 1);
-            wmGrid.Children.Add(_txtWatermarkStatus);
-            wmGrid.Children.Add(_btnToggleWatermark);
-            wmBox.Child = wmGrid;
-            sp.Children.Add(wmBox);
-
-            sp.Children.Add(new TextBlock
-            {
-                Text = "要求：AMD Adrenalin 26.10.1 及以上驱动；游玩前建议重编着色器，并关闭悬浮窗 / AFMF / Boost。",
-                FontSize = 11.5,
-                Foreground = _textMuted,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 10, 0, 0)
-            });
-
-            card.Child = sp;
-            return card;
-        }
-
-        private Border BuildGpuAndDiagCard()
-        {
-            var card = CreateSteamCard();
-            var sp = new StackPanel();
-            sp.Children.Add(CreateCardTitle("显卡与环境检测", "选择目标 AMD 显卡、拦截自动更新与诊断游戏签名"));
-
-            _cmbGpu = CreateSteamComboBox();
-            _cmbGpu.Margin = new Thickness(0, 10, 0, 8);
-            _cmbGpu.SelectionChanged += async (s, e) =>
-            {
-                if (_suppressGpuComboEvent) return;
-                var g = _cmbGpu.SelectedItem as AmdGpuInfo;
-                if (g != null)
-                {
-                    _selectedGpu = g;
-                    _settings.SelectedPnpDeviceId = g.PnpDeviceId;
-                    DriverEngine.SaveSettings(_settings);
-                    var spoofSt = await Task.Run(() => GpuSpoofEngine.InspectGpu(g));
-                    bool isGPatched = g.Scan != null && g.Scan.State == PatchScanState.Patched;
-                    bool hasBk = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(g));
-                    if (!ReferenceEquals(_selectedGpu, g)) return;
-                    _spoofStatus = spoofSt;
-                    _hasRecoverableBackup = hasBk;
-                    UpdateHeroUi();
-                    UpdateSpoofUi();
-                }
-            };
-            sp.Children.Add(_cmbGpu);
-
-            // Windows Update Guard Row
-            var wuBox = CreateInnerRow();
-            var wuGrid = new Grid();
-            wuGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            wuGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            _txtWuStatus = new TextBlock
-            {
-                Text = "驱动自动更新状态：检测中",
-                FontSize = 12,
-                Foreground = _textSecondary,
-                TextWrapping = TextWrapping.Wrap,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 8, 0)
-            };
-            _btnToggleWu = CreateSubtleButton("禁止更新", 84, 28);
-            _btnToggleWu.Click += (s, e) => ToggleWuDriverUpdate();
-            Grid.SetColumn(_btnToggleWu, 1);
-            wuGrid.Children.Add(_txtWuStatus);
-            wuGrid.Children.Add(_btnToggleWu);
-            wuBox.Child = wuGrid;
-            sp.Children.Add(wuBox);
-
-            // Game FSR Signature Diagnostics
-            var diagBox = CreateInnerRow();
-            diagBox.Margin = new Thickness(0, 8, 0, 0);
-            var diagStack = new StackPanel();
-            var diagHead = new Grid();
-            diagHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            diagHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            diagHead.Children.Add(new TextBlock
-            {
-                Text = "游戏 FSR 3.1 签名诊断",
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _textPrimary,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            var btnScan = CreateSubtleButton("选择目录", 84, 26);
-            btnScan.Click += async (s, e) =>
-            {
-                using (var dlg = new Forms.FolderBrowserDialog { Description = "选择游戏安装目录" })
-                {
-                    if (dlg.ShowDialog() == Forms.DialogResult.OK)
-                        await RunGameScanAsync(dlg.SelectedPath);
-                }
-            };
-            Grid.SetColumn(btnScan, 1);
-            diagHead.Children.Add(btnScan);
-            diagStack.Children.Add(diagHead);
-
-            _txtDiagHint = new TextBlock
-            {
-                Text = "可直接拖入游戏文件夹，检测是否为厂商自签名。",
-                FontSize = 11.5,
-                Foreground = _textMuted,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 4, 0, 0)
-            };
-            diagStack.Children.Add(_txtDiagHint);
-
-            _diagResultPanel = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
-            diagStack.Children.Add(_diagResultPanel);
-            diagBox.Child = diagStack;
-            sp.Children.Add(diagBox);
-
-            // Community QQ Feedback Group Row
-            var qqBox = CreateInnerRow();
-            qqBox.Margin = new Thickness(0, 8, 0, 0);
-            var qqGrid = new Grid();
-            qqGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            qqGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var qqInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            qqInfo.Children.Add(new TextBlock
-            {
-                Text = "问题反馈 / 交流群",
-                FontSize = 11.5,
-                Foreground = _textSecondary
-            });
-            qqInfo.Children.Add(new TextBlock
-            {
-                Text = "QQ群：1132943188",
-                FontSize = 12.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _cyanFg,
-                Margin = new Thickness(0, 2, 0, 0)
-            });
-            qqGrid.Children.Add(qqInfo);
-
-            var btnCopyQq = CreateSubtleButton("复制群号", 84, 28);
-            btnCopyQq.Click += async (s, e) =>
-            {
-                if (TryCopyToClipboard("1132943188"))
-                {
-                    btnCopyQq.Content = "已复制 ✓";
-                    Log("已复制反馈 QQ 群号：1132943188");
-                    await Task.Delay(1600);
-                    btnCopyQq.Content = "复制群号";
-                }
-                else
-                {
-                    Log("复制 QQ 群号失败：剪贴板正被其他程序占用（QQ群：1132943188）。");
-                }
-            };
-            Grid.SetColumn(btnCopyQq, 1);
-            qqGrid.Children.Add(btnCopyQq);
-            qqBox.Child = qqGrid;
-            sp.Children.Add(qqBox);
-
-            // Free & Open-Source Anti-Resale Notice (fills right-card lower blank area)
-            var freeNoticeBox = new Border
-            {
-                Background = BrushHex("#291E1C"),
-                BorderBrush = BrushHex("#7A3E36"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(11, 9, 11, 9),
-                Margin = new Thickness(0, 8, 0, 0)
-            };
-            var freeNoticeSp = new StackPanel();
-            freeNoticeSp.Children.Add(new TextBlock
-            {
-                Text = "免费开源声明 · 严禁任何形式倒卖",
-                FontSize = 12,
-                FontWeight = FontWeights.Bold,
-                Foreground = _amberFg
-            });
-            freeNoticeSp.Children.Add(new TextBlock
-            {
-                Text = "NovaFSR 由作者「时一Five」基于 GPL-3.0 协议完全免费开源，从未在任何平台收费售卖或授权代售。如果您是花钱购买本软件，请立即申请退款并举报无良倒卖商！免费原版请加 QQ 群 1132943188 或前往 GitHub 获取。",
-                FontSize = 11.5,
-                Foreground = _textPrimary,
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 17,
-                Margin = new Thickness(0, 4, 0, 0)
-            });
-            freeNoticeBox.Child = freeNoticeSp;
-            sp.Children.Add(freeNoticeBox);
-
-            card.Child = sp;
-            return card;
-        }
-
-        private Border BuildGpuSpoofCard()
-        {
-            var card = CreateSteamCard();
-            card.Padding = new Thickness(16, 11, 16, 11);
-            card.Margin = new Thickness(0, 0, 0, 12);
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
-            var head = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            head.Children.Add(new TextBlock
-            {
-                Text = "显卡型号伪装（AMD 独显）",
-                FontSize = 13.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _textPrimary,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-
-            _spoofPill = new Border
-            {
-                Background = _bgInner,
-                CornerRadius = new CornerRadius(3),
-                Padding = new Thickness(7, 2, 7, 2),
-                Margin = new Thickness(8, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            _spoofPillText = new TextBlock
-            {
-                Text = "检测中",
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _textSecondary
-            };
-            _spoofPill.Child = _spoofPillText;
-            head.Children.Add(_spoofPill);
-            left.Children.Add(head);
-
-            _txtSpoofInfo = new TextBlock
-            {
-                Text = "正在读取独显硬件原型号...",
-                FontSize = 11.5,
-                Foreground = _textSecondary,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 4, 0, 0)
-            };
-            left.Children.Add(_txtSpoofInfo);
-            grid.Children.Add(left);
-
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _btnSpoofApply = CreateGradientButton("改为 RX 560", 112, 30, _steamBlueGrad, _steamBlueHover);
-            _btnSpoofApply.Click += async (s, e) => await ExecuteApplySpoofAsync();
-
-            _btnSpoofRestore = CreateGradientButton("还原型号", 112, 30, _steamGreenGrad, _steamGreenHover);
-            _btnSpoofRestore.Visibility = Visibility.Collapsed;
-            _btnSpoofRestore.Click += async (s, e) => await ExecuteRestoreSpoofAsync();
-
-            btns.Children.Add(_btnSpoofApply);
-            btns.Children.Add(_btnSpoofRestore);
-            Grid.SetColumn(btns, 1);
-            grid.Children.Add(btns);
-
-            card.Child = grid;
-            return card;
-        }
-
-        private Border BuildLogCard()
-        {
-            var card = CreateSteamCard();
-            card.Padding = new Thickness(14, 10, 14, 12);
-            var sp = new StackPanel();
-            var logHead = new Grid { Margin = new Thickness(0, 0, 0, 6) };
-            logHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            logHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            logHead.Children.Add(new TextBlock
-            {
-                Text = "运行日志",
-                FontSize = 12.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _textSecondary,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            var btnDiag = CreateSubtleButton("复制诊断信息", 98, 24);
-            btnDiag.FontSize = 11.5;
+            var btnDiag = TitaniumUiFactory.CreateMechanicalSilverButton("复制诊断信息", 106, 32, 6, 12);
+            btnDiag.Margin = new Thickness(0, 0, 8, 0);
             btnDiag.Click += async (s, e) =>
             {
                 try
@@ -950,15 +1754,15 @@ namespace NovaFSR
                     {
                         btnDiag.Content = "已复制 ✓";
                         Log("已复制完整诊断信息到剪贴板，可直接发群排查。");
-                        await Task.Delay(1600);
+                        await Task.Delay(1500);
                         btnDiag.Content = "复制诊断信息";
                     }
                     else
                     {
                         Directory.CreateDirectory(DriverEngine.LogsDir);
                         string fallbackFile = System.IO.Path.Combine(DriverEngine.LogsDir, "diagnostic_report.txt");
-                        File.WriteAllText(fallbackFile, report, System.Text.Encoding.UTF8);
-                        Log("剪贴板被其他程序占用，已自动导出诊断文件：" + fallbackFile);
+                        File.WriteAllText(fallbackFile, report, Encoding.UTF8);
+                        Log("剪贴板被占用，已导出诊断文件：" + fallbackFile);
                         try { Process.Start("notepad.exe", fallbackFile); } catch { }
                     }
                 }
@@ -967,157 +1771,348 @@ namespace NovaFSR
                     Log("复制诊断信息失败：" + ex.Message);
                 }
             };
-            Grid.SetColumn(btnDiag, 1);
-            logHead.Children.Add(btnDiag);
-            sp.Children.Add(logHead);
-            _txtLog = new TextBox
+
+            var btnUpdate = TitaniumUiFactory.CreateMechanicalSilverButton("检查更新", 86, 32, 6, 12);
+            btnUpdate.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await CheckAndShowUpdateAsync(silent: false); };
+
+            actions.Children.Add(btnBackups);
+            actions.Children.Add(btnShortcut);
+            actions.Children.Add(btnDiag);
+            actions.Children.Add(btnUpdate);
+            Grid.SetRow(actions, 1);
+            g.Children.Add(actions);
+
+            _logsContentHost = g;
+        }
+
+        private void OpenLogsSheet()
+        {
+            if (_logsContentHost == null) BuildLogsSheetContent();
+            if (_txtLog != null)
             {
-                IsReadOnly = true,
-                Height = 86,
-                Padding = new Thickness(8, 6, 8, 6),
-                FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
-                FontSize = 11.5,
-                Background = _bgInner,
-                Foreground = _textSecondary,
-                BorderBrush = _borderHair,
-                BorderThickness = new Thickness(1),
+                _txtLog.Text = _logBuffer.ToString();
+                _txtLog.ScrollToEnd();
+            }
+            ShowOverlaySheet("logs", "运行日志与诊断", _logsContentHost, 580);
+        }
+
+        // ==================== Sheet 6: 内置使用文档 ====================
+        private void OpenDocsSheet(int initialTab)
+        {
+            var root = new Grid { Height = 385 };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            string[] tabTitles = new string[] { "快速上手", "模型与倍率", "水印与排障", "关于与开源" };
+            Button[] tabBtns = new Button[4];
+            var bodyScroll = new ScrollViewer
+            {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                TextWrapping = TextWrapping.Wrap
+                Padding = new Thickness(14, 12, 14, 12)
             };
-            sp.Children.Add(_txtLog);
-            card.Child = sp;
-            return card;
-        }
-
-        // ==================== Steam Styled Controls ====================
-        private Border CreateSteamCard()
-        {
-            return new Border
+            var bodyBox = new Border
             {
-                Background = _bgCard,
-                BorderBrush = _borderHair,
+                CornerRadius = new CornerRadius(10),
+                Background = TitaniumPalette.Freeze(Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF)),
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x66, 0x9A, 0x9C, 0x98)),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(16, 14, 16, 14)
+                Child = bodyScroll
             };
-        }
 
-        private Border CreateInnerRow()
-        {
-            return new Border
+            Action<int> selectTab = idx =>
             {
-                Background = _bgInner,
-                BorderBrush = _borderHair,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(10, 8, 10, 8)
+                for (int i = 0; i < 4; i++)
+                {
+                    bool act = (i == idx);
+                    tabBtns[i].Background = act ? (Brush)TitaniumPalette.Hex("#30312F") : TitaniumPalette.KeycapBrush();
+                    tabBtns[i].Foreground = act ? Brushes.White : TitaniumPalette.Ink;
+                }
+                bodyScroll.Content = BuildDocsTabContent(idx);
+                bodyScroll.ScrollToTop();
             };
+
+            var tabRow = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            for (int i = 0; i < 4; i++)
+            {
+                tabRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                if (i < 3) tabRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                int capIdx = i;
+                var b = new Button
+                {
+                    Content = tabTitles[i],
+                    Height = 32,
+                    Cursor = Cursors.Hand,
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    BorderBrush = TitaniumPalette.Hex("#9A9C98"),
+                    BorderThickness = new Thickness(1)
+                };
+                var tpl = new ControlTemplate(typeof(Button));
+                var bd = new FrameworkElementFactory(typeof(Border));
+                bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+                bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+                bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+                bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+                var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+                cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+                bd.AppendChild(cp);
+                tpl.VisualTree = bd;
+                b.Template = tpl;
+                b.Click += (s, e) => selectTab(capIdx);
+                Grid.SetColumn(b, i * 2);
+                tabRow.Children.Add(b);
+                tabBtns[i] = b;
+            }
+
+            Grid.SetRow(tabRow, 0);
+            Grid.SetRow(bodyBox, 1);
+            root.Children.Add(tabRow);
+            root.Children.Add(bodyBox);
+
+            selectTab(Math.Max(0, Math.Min(3, initialTab)));
+            ShowOverlaySheet("docs", "NovaFSR 使用文档", root, 580);
         }
 
-        private StackPanel CreateCardTitle(string title, string sub)
+        private UIElement BuildDocsTabContent(int tabIndex)
         {
             var sp = new StackPanel();
-            sp.Children.Add(new TextBlock
+            if (tabIndex == 0)
             {
-                Text = title,
-                FontSize = 14,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _textPrimary
-            });
-            sp.Children.Add(new TextBlock
+                AddDocHeading(sp, "环境要求");
+                AddDocPara(sp, "需安装 AMD Adrenalin 26.10.1 及以上驱动；压缩包务必完整解压到固定文件夹后再运行，切勿在压缩包预览中直接启动。");
+                AddDocHeading(sp, "三步使用流程");
+                AddDocPara(sp,
+                    "1. 检查主屏读数与驱动版本，建议先在顶部「工具」中禁止 Windows 自动更新驱动。\n" +
+                    "2. 选择升频模型（推荐 Exact），旋转右盘设定「质量优先」渲染倍率（1.5× 为官方默认，1.0× 等效 Native AA）。\n" +
+                    "3. 点击右下角橙色电源键启用；游玩结束后回到软件点击「恢复原版驱动」。");
+                AddDocHeading(sp, "实用交互");
+                AddDocPara(sp,
+                    "• 点击琥珀屏右下「输出分辨率」可切换 2K / 1080P / 4K 内部渲染预览值。\n" +
+                    "• 将游戏文件夹直接拖入窗口任意位置，可自动检测其中的 FidelityFX DLL 签名。\n" +
+                    "• v1.5.0 起点击右上角「×」直接退出软件，不再驻留系统托盘。");
+            }
+            else if (tabIndex == 1)
             {
-                Text = sub,
-                FontSize = 11.5,
-                Foreground = _textMuted,
-                Margin = new Thickness(0, 2, 0, 0),
-                TextWrapping = TextWrapping.Wrap
-            });
+                AddDocHeading(sp, "三档 FSR 4.1.2 模型（互斥）");
+                AddDocPara(sp,
+                    "• 原版：保持 AMD 官方完整版模型，兼容性最稳。\n" +
+                    "• Exact（推荐）：Cyboman Exact 离线 DXIL 重写无损加速，画质与官方逐字节一致，覆盖 RX 6000 / 7000 / 9000 全系独显。\n" +
+                    "• Lite：解除掌机/核显 SM 6.4 轻量模型白名单（仅对 RX 6000 / 7000 有效）。RX 9000 原生 FP8 更快更清晰，切 Lite 会变糊且无提帧。");
+                AddDocHeading(sp, "质量档自定义倍率（P6 · v1.5.0）");
+                AddDocPara(sp,
+                    "动态改写驱动 GetUpscaleRatioFromQualityMode 的 QUALITY 分支，支持 1.0× / 1.1× / 1.2× / 1.3× / 1.4× / 1.5× 六档。游戏内选择「质量优先」即按该倍率渲染（1.0× 等效 DLAA 全像素抗锯齿）。");
+                AddDocHeading(sp, "《三角洲行动》防闪退（P3）");
+                AddDocPara(sp,
+                    "扩展驱动返回给游戏的上下文封装体至 0x6B200，并通过 23 字节跳板初始化安全标志，解决进图/切分辨率/全屏切换越界崩溃。可在底部「兼容与恢复」中开关。");
+            }
+            else if (tabIndex == 2)
+            {
+                AddDocHeading(sp, "超分模型水印代码（MLSR-WATERMARK）");
+                AddDocPara(sp,
+                    "在「工具」中开启水印并重启游戏，可直观核验生效模型：\n" +
+                    "• 标准原版：FSR4 (9000 FP8) / FSR4-i8 (7000) / FSR4-i8-2 (6000)\n" +
+                    "• Exact 加速：FS4C (9000) / FSR4-C8 (7000) / FSR4-C8-2 (6000)\n" +
+                    "• 4.1.2 Lite：FSR4L-i8\n" +
+                    "• 1.0× 质量档：实时显示 NATIVE-AA 1.00x");
+                AddDocHeading(sp, "常见维护与急救");
+                AddDocPara(sp,
+                    "• 首次切 Exact 或 Lite 后建议清理一次 AMD 着色器缓存，进游戏重新预热。\n" +
+                    "• 掉驱动频繁可将驱动超时 (TDR) 放宽至 8s。\n" +
+                    "• 独显伪装 RX 560 后优先重启电脑生效；若尝试热重载导致黑屏，按 Win+Ctrl+Shift+B 唤醒显卡驱动。\n" +
+                    "• 备份永久存放于 C:\\ProgramData\\NovaFSR\\backups\\，支持手动选择旧备份恢复。");
+            }
+            else
+            {
+                AddDocHeading(sp, "NovaFSR v" + DriverEngine.AppVersion);
+                AddDocPara(sp,
+                    "作者：时一Five · 开源协议：GPL-3.0\n" +
+                    "仓库：https://github.com/Veloursfive/NovaFSR\n" +
+                    "反馈 / 交流 QQ 群：1132943188");
+                AddDocHeading(sp, "免费开源 · 严禁倒卖声明");
+                AddDocPara(sp,
+                    "本工具完全免费开源，从未在任何平台收费售卖或授权代售。如果您是花钱购买获得，请立即申请退款并举报无良倒卖商！");
+
+                var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+                var qqBtn = TitaniumUiFactory.CreateMechanicalSilverButton("复制 QQ 群号", 118, 34, 6, 12);
+                qqBtn.Margin = new Thickness(0, 0, 10, 0);
+                qqBtn.Click += async (s, e) =>
+                {
+                    if (TryCopyToClipboard("1132943188"))
+                    {
+                        qqBtn.Content = "已复制 ✓";
+                        await Task.Delay(1400);
+                        qqBtn.Content = "复制 QQ 群号";
+                    }
+                };
+                var updBtn = TitaniumUiFactory.CreateMechanicalSilverButton("检查更新", 96, 34, 6, 12);
+                updBtn.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await CheckAndShowUpdateAsync(silent: false); };
+                btnRow.Children.Add(qqBtn);
+                btnRow.Children.Add(updBtn);
+                sp.Children.Add(btnRow);
+            }
             return sp;
         }
 
-        private Button CreateGradientButton(string text, double width, double height, Brush normalBg, Brush hoverBg)
+        private static void AddDocHeading(StackPanel sp, string text)
         {
-            return CreateStyledButton(text, width, height, normalBg, hoverBg, Brushes.White, Brushes.Transparent);
-        }
-
-        private Button CreateSubtleButton(string text, double width, double height)
-        {
-            return CreateStyledButton(text, width, height, _subtleBtnBg, _subtleBtnHover, _textPrimary, _borderHair);
-        }
-
-        private Button CreateStyledButton(string text, double width, double height, Brush bg, Brush hoverBg, Brush fg, Brush border)
-        {
-            var btn = new Button
+            sp.Children.Add(new TextBlock
             {
-                Content = text,
-                MinWidth = width,
-                Height = height,
+                Text = text,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink,
+                Margin = new Thickness(0, sp.Children.Count == 0 ? 0 : 12, 0, 4)
+            });
+        }
+
+        private static void AddDocPara(StackPanel sp, string text)
+        {
+            sp.Children.Add(new TextBlock
+            {
+                Text = text,
                 FontSize = 12.5,
-                FontWeight = FontWeights.Medium,
-                Foreground = fg,
-                Background = bg,
-                BorderBrush = border,
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand
-            };
-
-            var tpl = new ControlTemplate(typeof(Button));
-            var bd = new FrameworkElementFactory(typeof(Border));
-            bd.Name = "bd";
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
-            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
-            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
-            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
-            bd.SetValue(Border.PaddingProperty, new Thickness(14, 0, 14, 0));
-
-            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-            cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
-            bd.AppendChild(cp);
-            tpl.VisualTree = bd;
-
-            var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, hoverBg, "bd"));
-            tpl.Triggers.Add(hoverTrigger);
-
-            var disabledTrigger = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
-            disabledTrigger.Setters.Add(new Setter(UIElement.OpacityProperty, 0.42, "bd"));
-            tpl.Triggers.Add(disabledTrigger);
-
-            btn.Template = tpl;
-            return btn;
+                LineHeight = 20,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap
+            });
         }
 
-        private RadioButton CreateSteamRadio(string label, string groupName, bool isChecked)
+        // ==================== Primary Panel Interaction Handlers ====================
+        private void OnKnobStepChanged(int step)
         {
-            return new RadioButton
+            UpdateLcdResolutionReadout(step);
+            if (_isPreviewSnapshotMode) return;
+
+            double ratio = Math.Round(step / 10.0, 1);
+            _settings.QualityScaleRatio = ratio;
+            _settings.EnableQualityNativeAa = (ratio <= 1.01);
+            DriverEngine.SaveSettings(_settings);
+            UpdateDashboardUi();
+        }
+
+        private void OnModelButtonClicked(Fsr4ModelMode mode)
+        {
+            if (!_isPreviewSnapshotMode && IsCurrentGpuPatched())
             {
-                Content = label,
-                GroupName = groupName,
-                IsChecked = isChecked,
-                Foreground = _textPrimary,
-                FontSize = 12,
-                Cursor = Cursors.Hand,
-                VerticalContentAlignment = VerticalAlignment.Center
-            };
-        }
+                OpenLockedSheet();
+                return;
+            }
+            if (_isPreviewSnapshotMode && _snapPowered)
+            {
+                OpenLockedSheet();
+                return;
+            }
 
-        private Fsr4ModelMode GetSelectedModelModeFromUi()
-        {
-            if (_rbModelCybomanExact != null && _rbModelCybomanExact.IsChecked == true) return Fsr4ModelMode.CybomanExact;
-            if (_rbModelLite != null && _rbModelLite.IsChecked == true) return Fsr4ModelMode.Lite;
-            return Fsr4ModelMode.Default;
-        }
+            if (_isPreviewSnapshotMode)
+            {
+                _snapModel = mode;
+                UpdateModelButtonsVisual(mode);
+                UpdateDashboardUi();
+                return;
+            }
 
-        private void OnModelModeSelected(Fsr4ModelMode mode)
-        {
+            if (mode == Fsr4ModelMode.Lite && DriverEngine.IsRdna4Rx9000Gpu(_selectedGpu))
+                Log("提醒：检测到 RX 9000 (RDNA 4) 显卡。原生 FP8 已是最优解，切 Lite 无提帧且画面变糊。");
+
             _settings.SetEffectiveModelMode(mode);
             DriverEngine.SaveSettings(_settings);
-            if (mode == Fsr4ModelMode.Lite && DriverEngine.IsRdna4Rx9000Gpu(_selectedGpu))
-                Log("提醒：检测到 RX 9000 (RDNA 4) 显卡。原生 FP8 模型已是最优解，强制切回 INT8 Lite (FSR4L-i8) 无帧数提升且画面变糊，不建议开启。");
-            if (IsCurrentGpuPatched())
-                Log("已切换模型模式为「" + GetModelModeLabel(mode) + "」：请先点击「恢复原版驱动」，再重新启用补丁以生效。");
-            UpdateHeroUi();
+            UpdateModelButtonsVisual(mode);
+            UpdateDashboardUi();
+        }
+
+        private void OnPowerButtonClicked()
+        {
+            if (_isBusy) return;
+            if (_isPreviewSnapshotMode)
+            {
+                if (_snapPowered) OpenRestoreConfirmSheet(false);
+                else OpenApplyConfirmSheet();
+                return;
+            }
+
+            if (_selectedGpu == null)
+            {
+                var _ = RefreshAllAsync();
+                return;
+            }
+
+            bool isPatched = IsCurrentGpuPatched();
+            bool isPatchable = _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.OriginalPatchable;
+            var state = DriverEngine.LoadState();
+            bool hasPending = state != null && state.PendingRecovery;
+            bool bootArmed = DriverEngine.IsBootRecoveryTaskArmed();
+
+            if (isPatched)
+                OpenRestoreConfirmSheet(false);
+            else if (isPatchable)
+                OpenApplyConfirmSheet();
+            else if (hasPending || bootArmed)
+                OpenRestoreConfirmSheet(true);
+        }
+
+        private async Task CycleNextGpuAsync()
+        {
+            if (_gpus == null || _gpus.Count <= 1 || _isPreviewSnapshotMode) return;
+            int idx = _gpus.IndexOf(_selectedGpu);
+            int next = (idx + 1) % _gpus.Count;
+            _selectedGpu = _gpus[next];
+            _settings.SelectedPnpDeviceId = _selectedGpu.PnpDeviceId;
+            DriverEngine.SaveSettings(_settings);
+            if (_cmbGpu != null)
+            {
+                _suppressGpuComboEvent = true;
+                try { _cmbGpu.SelectedItem = _selectedGpu; } finally { _suppressGpuComboEvent = false; }
+            }
+            var spoofSt = await Task.Run(() => GpuSpoofEngine.InspectGpu(_selectedGpu));
+            bool isGPatched = _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Patched;
+            _hasRecoverableBackup = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(_selectedGpu));
+            _spoofStatus = spoofSt;
+            UpdateDashboardUi();
+            UpdateSpoofUi();
+        }
+
+        private void CycleOutputResolutionPreset()
+        {
+            _outPresetIdx = (_outPresetIdx + 1) % OutputPresets.Length;
+            _outWidth = OutputPresets[_outPresetIdx][0];
+            _outHeight = OutputPresets[_outPresetIdx][1];
+            UpdateLcdResolutionReadout(_knob.Step);
+        }
+
+        private void UpdateLcdResolutionReadout(int step)
+        {
+            double ratio = step / 10.0;
+            int inW = (int)Math.Round(_outWidth / ratio);
+            int inH = (int)Math.Round(_outHeight / ratio);
+            if (_lcdInternalRes != null) _lcdInternalRes.Text = string.Format("{0}×{1}", inW, inH);
+            if (_lcdOutputRes != null) _lcdOutputRes.Text = string.Format("{0}×{1}", _outWidth, _outHeight);
+        }
+
+        private void UpdateModelButtonsVisual(Fsr4ModelMode mode)
+        {
+            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelDefault, _ledModelDefault, _txtModelDefault, mode == Fsr4ModelMode.Default);
+            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelExact, _ledModelExact, _txtModelExact, mode == Fsr4ModelMode.CybomanExact);
+            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelLite, _ledModelLite, _txtModelLite, mode == Fsr4ModelMode.Lite);
+        }
+
+        private void UpdateGuardBadgeCount()
+        {
+            if (_txtGuardCount == null) return;
+            bool safe = _isPreviewSnapshotMode ? _snapSafe : _settings.EnableDeltaForceCrashFix;
+            bool rec = _isPreviewSnapshotMode ? _snapRecover : _settings.EnableBootSelfHeal;
+            int cnt = (safe ? 1 : 0) + (rec ? 1 : 0);
+            _txtGuardCount.Text = cnt + "/2";
+        }
+
+        private static string GetShortModelLabel(Fsr4ModelMode mode)
+        {
+            if (mode == Fsr4ModelMode.CybomanExact) return "Exact";
+            if (mode == Fsr4ModelMode.Lite) return "Lite";
+            return "原版";
         }
 
         private static string GetModelModeLabel(Fsr4ModelMode mode)
@@ -1127,282 +2122,279 @@ namespace NovaFSR
             return "标准 FSR 4.1.2 完整模型";
         }
 
-        private CheckBox CreateSteamToggle(string label, bool isChecked)
+        private static int RatioToStep(float ratio)
         {
-            var cb = new CheckBox
-            {
-                Content = label,
-                IsChecked = isChecked,
-                Foreground = _textPrimary,
-                FontSize = 12.5,
-                Cursor = Cursors.Hand
-            };
-
-            var tpl = new ControlTemplate(typeof(CheckBox));
-            var grid = new FrameworkElementFactory(typeof(Grid));
-            var c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
-            c1.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
-            var c2 = new FrameworkElementFactory(typeof(ColumnDefinition));
-            c2.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
-            grid.AppendChild(c1);
-            grid.AppendChild(c2);
-
-            var track = new FrameworkElementFactory(typeof(Border));
-            track.Name = "track";
-            track.SetValue(Border.WidthProperty, 36.0);
-            track.SetValue(Border.HeightProperty, 19.0);
-            track.SetValue(Border.CornerRadiusProperty, new CornerRadius(9.5));
-            track.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-            track.SetValue(Border.BorderBrushProperty, _borderAccent);
-            track.SetValue(Border.BackgroundProperty, _bgInner);
-            track.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-            track.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 10, 0));
-
-            var thumb = new FrameworkElementFactory(typeof(Border));
-            thumb.Name = "thumb";
-            thumb.SetValue(Border.WidthProperty, 13.0);
-            thumb.SetValue(Border.HeightProperty, 13.0);
-            thumb.SetValue(Border.CornerRadiusProperty, new CornerRadius(6.5));
-            thumb.SetValue(Border.BackgroundProperty, _textSecondary);
-            thumb.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
-            thumb.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-            thumb.SetValue(FrameworkElement.MarginProperty, new Thickness(2.5, 0, 2.5, 0));
-            track.AppendChild(thumb);
-
-            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-            cp.SetValue(Grid.ColumnProperty, 1);
-            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-            cp.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
-
-            grid.AppendChild(track);
-            grid.AppendChild(cp);
-            tpl.VisualTree = grid;
-
-            var checkedTrigger = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
-            checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, BrushHex("#1A9FFF"), "track"));
-            checkedTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, BrushHex("#1A9FFF"), "track"));
-            checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, Brushes.White, "thumb"));
-            checkedTrigger.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right, "thumb"));
-            tpl.Triggers.Add(checkedTrigger);
-
-            cb.Template = tpl;
-            return cb;
+            int s = (int)Math.Round(ratio * 10.0f);
+            if (s < 10) return 10;
+            if (s > 15) return 15;
+            return s;
         }
 
-        private ComboBox CreateSteamComboBox()
+        private void SetPowerLed(bool lit)
         {
-            var cb = new ComboBox
+            if (_powerLed == null) return;
+            if (lit)
             {
-                FontSize = 12,
-                Height = 32,
-                Foreground = _textPrimary,
-                Background = _bgInner,
-                BorderBrush = _borderHair,
-                DisplayMemberPath = "ComboLabel"
-            };
-
-            // Full dark Steam ControlTemplate so dropdown & box are crisp on every Windows version
-            var tpl = new ControlTemplate(typeof(ComboBox));
-            var rootGrid = new FrameworkElementFactory(typeof(Grid));
-
-            var toggle = new FrameworkElementFactory(typeof(ToggleButton));
-            toggle.Name = "ToggleButton";
-            toggle.SetValue(ToggleButton.FocusableProperty, false);
-            toggle.SetValue(ToggleButton.ClickModeProperty, ClickMode.Press);
-            toggle.SetBinding(ToggleButton.IsCheckedProperty, new System.Windows.Data.Binding("IsDropDownOpen")
+                _powerLed.Background = TitaniumPalette.Hex("#FFD690");
+                _powerLed.BorderBrush = TitaniumPalette.PopOrange;
+                _powerLed.BorderThickness = new Thickness(1.8);
+                _powerLed.Effect = new DropShadowEffect
+                {
+                    Color = Color.FromRgb(0xF5, 0x6C, 0x28),
+                    Opacity = 0.95,
+                    ShadowDepth = 0,
+                    BlurRadius = 11
+                };
+            }
+            else
             {
-                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent),
-                Mode = System.Windows.Data.BindingMode.TwoWay
-            });
-
-            var toggleTpl = new ControlTemplate(typeof(ToggleButton));
-            var tBd = new FrameworkElementFactory(typeof(Border));
-            tBd.Name = "tBd";
-            tBd.SetValue(Border.BackgroundProperty, _bgInner);
-            tBd.SetValue(Border.BorderBrushProperty, _borderHair);
-            tBd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-            tBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
-            var arrow = new FrameworkElementFactory(typeof(TextBlock));
-            arrow.SetValue(TextBlock.TextProperty, "▾");
-            arrow.SetValue(TextBlock.ForegroundProperty, _textSecondary);
-            arrow.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right);
-            arrow.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-            arrow.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 10, 0));
-            tBd.AppendChild(arrow);
-            toggleTpl.VisualTree = tBd;
-            toggle.SetValue(Control.TemplateProperty, toggleTpl);
-            rootGrid.AppendChild(toggle);
-
-            var contentSite = new FrameworkElementFactory(typeof(ContentPresenter));
-            contentSite.Name = "ContentSite";
-            contentSite.SetValue(UIElement.IsHitTestVisibleProperty, false);
-            contentSite.SetBinding(ContentPresenter.ContentProperty, new System.Windows.Data.Binding("SelectionBoxItem")
-            {
-                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-            });
-            contentSite.SetBinding(ContentPresenter.ContentTemplateProperty, new System.Windows.Data.Binding("SelectionBoxItemTemplate")
-            {
-                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-            });
-            contentSite.SetValue(TextBlock.ForegroundProperty, _textPrimary);
-            contentSite.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-            contentSite.SetValue(FrameworkElement.MarginProperty, new Thickness(10, 0, 26, 0));
-            contentSite.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-            rootGrid.AppendChild(contentSite);
-
-            var popup = new FrameworkElementFactory(typeof(Popup));
-            popup.Name = "Popup";
-            popup.SetValue(Popup.PlacementProperty, PlacementMode.Bottom);
-            popup.SetValue(Popup.AllowsTransparencyProperty, true);
-            popup.SetValue(Popup.FocusableProperty, false);
-            popup.SetValue(Popup.PopupAnimationProperty, PopupAnimation.Fade);
-            popup.SetBinding(Popup.IsOpenProperty, new System.Windows.Data.Binding("IsDropDownOpen")
-            {
-                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-            });
-
-            var dropBorder = new FrameworkElementFactory(typeof(Border));
-            dropBorder.SetValue(Border.BackgroundProperty, _bgCard);
-            dropBorder.SetValue(Border.BorderBrushProperty, _borderAccent);
-            dropBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-            dropBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
-            dropBorder.SetBinding(FrameworkElement.MinWidthProperty, new System.Windows.Data.Binding("ActualWidth")
-            {
-                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
-            });
-            var sv = new FrameworkElementFactory(typeof(ScrollViewer));
-            var itemsPresenter = new FrameworkElementFactory(typeof(ItemsPresenter));
-            sv.AppendChild(itemsPresenter);
-            dropBorder.AppendChild(sv);
-            popup.AppendChild(dropBorder);
-            rootGrid.AppendChild(popup);
-
-            tpl.VisualTree = rootGrid;
-            cb.Template = tpl;
-
-            var itemStyle = new Style(typeof(ComboBoxItem));
-            itemStyle.Setters.Add(new Setter(ComboBoxItem.ForegroundProperty, _textPrimary));
-            itemStyle.Setters.Add(new Setter(ComboBoxItem.BackgroundProperty, Brushes.Transparent));
-            itemStyle.Setters.Add(new Setter(ComboBoxItem.PaddingProperty, new Thickness(10, 7, 10, 7)));
-            var hoverT = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hoverT.Setters.Add(new Setter(ComboBoxItem.BackgroundProperty, _subtleBtnBg));
-            itemStyle.Triggers.Add(hoverT);
-            cb.ItemContainerStyle = itemStyle;
-
-            return cb;
-        }
-
-        // ==================== Risk Disclaimer Modal (SizeToContent = Height, Zero Clipping!) ====================
-        private void ShowRiskDisclaimerModal(bool forceChoice)
-        {
-            var dlg = new Window
-            {
-                Title = "风险提示 · NovaFSR (by " + DriverEngine.AuthorName + ")",
-                Owner = this,
-                Width = 520,
-                SizeToContent = SizeToContent.Height,
-                ResizeMode = ResizeMode.NoResize,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Background = _bgCanvas,
-                Foreground = _textPrimary,
-                FontFamily = FontFamily
-            };
-            dlg.SourceInitialized += (s, e) =>
-            {
-                IntPtr h = new WindowInteropHelper(dlg).Handle;
-                NativeWin32.ApplySteamDarkWindowStyle(h);
-            };
-
-            var root = new StackPanel { Margin = new Thickness(24, 20, 24, 22) };
-
-            root.Children.Add(new TextBlock
-            {
-                Text = "使用前风险告知",
-                FontSize = 18,
-                FontWeight = FontWeights.Bold,
-                Foreground = _amberFg
-            });
-            root.Children.Add(new TextBlock
-            {
-                Text = "NovaFSR v" + DriverEngine.AppVersion + " · 作者：" + DriverEngine.AuthorName,
-                FontSize = 12,
-                Foreground = _textSecondary,
-                Margin = new Thickness(0, 3, 0, 14)
-            });
-
-            var box = new Border
-            {
-                Background = _bgCard,
-                BorderBrush = _borderHair,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(16, 14, 16, 14)
-            };
-            box.Child = new TextBlock
-            {
-                Text =
-                    "1. 驱动签名变动：启用补丁后，系统驱动组件将暂时失去官方数字签名；游戏结束后请及时点击「恢复原版驱动」。\n\n" +
-                    "2. 反作弊风险：本工具不修改游戏文件，但在含内核级反作弊（ACE / EAC / Vanguard 等）的联网游戏中使用并非零风险，如触发策略拦截或账号异常需自行承担后果。\n\n" +
-                    "3. 防闪退建议：使用前请关闭 Windows 与 Adrenalin 驱动自动更新，保持「重启自动恢复」开启，并在游戏内重新预热着色器。",
-                FontSize = 12.5,
-                Foreground = _textPrimary,
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 20
-            };
-            root.Children.Add(box);
-
-            var chkAgree = new CheckBox
-            {
-                Content = "我已了解上述风险，自愿承担使用后果",
-                IsChecked = _settings.RiskAcknowledged,
-                Foreground = _textPrimary,
-                FontSize = 13,
-                Margin = new Thickness(0, 16, 0, 18),
-                VerticalContentAlignment = VerticalAlignment.Center
-            };
-            root.Children.Add(chkAgree);
-
-            var btnRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right
-            };
-            var btnCancel = CreateSubtleButton(forceChoice ? "退出软件" : "关闭", 104, 36);
-            btnCancel.Margin = new Thickness(0, 0, 10, 0);
-            btnCancel.Click += (s, e) =>
-            {
-                dlg.DialogResult = false;
-                dlg.Close();
-            };
-
-            var btnOk = CreateGradientButton("同意并继续", 126, 36, _steamBlueGrad, _steamBlueHover);
-            btnOk.IsEnabled = chkAgree.IsChecked == true;
-            chkAgree.Checked += (s, e) => btnOk.IsEnabled = true;
-            chkAgree.Unchecked += (s, e) => btnOk.IsEnabled = false;
-            btnOk.Click += (s, e) =>
-            {
-                _settings.RiskAcknowledged = true;
-                DriverEngine.SaveSettings(_settings);
-                dlg.DialogResult = true;
-                dlg.Close();
-            };
-
-            btnRow.Children.Add(btnCancel);
-            btnRow.Children.Add(btnOk);
-            root.Children.Add(btnRow);
-
-            dlg.Content = root;
-            bool? res = dlg.ShowDialog();
-            if (forceChoice && res != true)
-            {
-                _allowDirectExit = true;
-                Close();
+                _powerLed.Background = TitaniumPalette.Hex("#767971");
+                _powerLed.BorderBrush = TitaniumPalette.Hex("#353632");
+                _powerLed.BorderThickness = new Thickness(1);
+                _powerLed.Effect = null;
             }
         }
 
-        // ==================== Lifecycle & Actions ====================
+        private void UpdateDashboardUi()
+        {
+            if (_isPreviewSnapshotMode)
+            {
+                UpdateModelButtonsVisual(_snapModel);
+                UpdateGuardBadgeCount();
+                UpdateLcdResolutionReadout(_knob.Step);
+                _lcdStateText.Text = _snapPowered ? (GetShortModelLabel(_snapModel) + " · 签名临时失效") : "原版驱动 · 签名完整";
+                _lcdStateDot.Fill = TitaniumPalette.LcdAmber;
+                SetPowerLed(_snapPowered);
+                _txtPowerLabel.Text = _snapPowered
+                    ? "恢复原版驱动"
+                    : (_snapModel == Fsr4ModelMode.Default ? "应用原版设置" : "启用 " + GetShortModelLabel(_snapModel) + " 加速");
+                _btnPower.IsEnabled = true;
+                return;
+            }
+
+            var state = DriverEngine.LoadState();
+            bool bootTaskArmed = DriverEngine.IsBootRecoveryTaskArmed();
+            UpdateGuardBadgeCount();
+
+            if (_selectedGpu == null)
+            {
+                _lcdStateDot.Fill = TitaniumPalette.LcdRed;
+                _lcdStateText.Text = "未检测到 AMD 显卡";
+                _lcdDriverText.Text = "DRV --";
+                _lcdDeviceName.Text = "点击右侧重试检测";
+                _lcdDeviceName.ToolTip = "未找到可用的 AMD Radeon 显卡设备";
+                _lcdSpoofTag.Visibility = Visibility.Collapsed;
+                _lcdGpuCycleBtn.Visibility = Visibility.Collapsed;
+                _knob.SetStateFlags(false, false, true);
+                SetPowerLed(false);
+                _txtPowerLabel.Text = "重新检测显卡";
+                _btnPower.IsEnabled = !_isBusy;
+                return;
+            }
+
+            var g = _selectedGpu;
+            bool isPatched = g.Scan != null && g.Scan.State == PatchScanState.Patched;
+            bool isPatchable = g.Scan != null && g.Scan.State == PatchScanState.OriginalPatchable;
+            bool sigValid = g.Signature != null && g.Signature.IsValid;
+            bool hasPending = state != null && state.PendingRecovery;
+
+            bool liteAvail = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
+            bool liteActive = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched;
+            bool cyboAvail = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.Available;
+            bool cyboActive = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.AlreadyPatched;
+            bool naaAvail = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.Available;
+            bool naaCustom = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.SupportsCustomRatios;
+            bool naaActive = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.AlreadyPatched;
+            float activeRatio = (g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.ActiveRatio > 0f)
+                ? g.Scan.QualityNativeAa.ActiveRatio : 1.5f;
+
+            Fsr4ModelMode selectedMode = _settings.GetEffectiveModelMode();
+            Fsr4ModelMode activeMode = cyboActive ? Fsr4ModelMode.CybomanExact : (liteActive ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
+
+            // Model button availability
+            bool cyboSelectable = cyboAvail || cyboActive;
+            _btnModelExact.IsEnabled = cyboSelectable;
+            if (cyboSelectable)
+            {
+                _btnModelExact.ToolTip = "Cyboman Exact 无损画质提帧（RX 6000 / 7000 / 9000）";
+            }
+            else if (g.Scan != null && g.Scan.CybomanExact != null && !g.Scan.CybomanExact.PakPresent)
+            {
+                _btnModelExact.ToolTip = "缺少 cyboman_exact.pak，点击顶部版本牌检查更新可一键补全";
+            }
+            else if (g.Scan != null && g.Scan.CybomanExact != null && !string.IsNullOrWhiteSpace(g.Scan.CybomanExact.StatusSummary))
+            {
+                _btnModelExact.ToolTip = g.Scan.CybomanExact.StatusSummary;
+            }
+            else
+            {
+                _btnModelExact.ToolTip = "当前显卡/驱动不支持 Exact";
+            }
+
+            if (!cyboSelectable && selectedMode == Fsr4ModelMode.CybomanExact && !isPatched)
+            {
+                selectedMode = Fsr4ModelMode.Default;
+                _settings.SetEffectiveModelMode(selectedMode);
+            }
+
+            bool liteSelectable = liteAvail || liteActive;
+            _btnModelLite.IsEnabled = liteSelectable;
+            if (!liteSelectable)
+            {
+                _btnModelLite.ToolTip = "当前驱动未包含 FSR 4.1.2 Lite 模型";
+            }
+            else if (DriverEngine.IsRdna4Rx9000Gpu(g))
+            {
+                _btnModelLite.ToolTip = "RX 9000 原生 FP8 更快更清晰，切 Lite 会变糊且无提帧，建议使用 Exact";
+            }
+            else
+            {
+                _btnModelLite.ToolTip = "FSR 4.1.2 Lite 高性能模型（仅对 RX 6000 / 7000 有效，RX 9000 不推荐）";
+            }
+
+            if (!liteSelectable && selectedMode == Fsr4ModelMode.Lite && !isPatched)
+            {
+                selectedMode = Fsr4ModelMode.Default;
+                _settings.SetEffectiveModelMode(selectedMode);
+            }
+
+            UpdateModelButtonsVisual(isPatched ? activeMode : selectedMode);
+
+            bool belowMin = IsAdrenalinBelowMin(g.FriendlyDriverVersion);
+            _lcdDriverText.Text = string.Format("DRV {0}{1}", g.ShownDriverVersion, belowMin ? "!" : "");
+            _lcdDriverText.ToolTip = belowMin
+                ? "当前驱动低于 26.10.1，建议升级 AMD Adrenalin 驱动"
+                : string.Format("amdxcffx64 v{0}", g.FileVersion);
+
+            _lcdDeviceName.Text = g.DisplayName;
+            _lcdDeviceName.ToolTip = string.Format("{0}\namdxcffx64 v{1}\n{2}", g.DisplayName, g.FileVersion, g.AmdxcffxPath ?? "");
+            _lcdSpoofTag.Visibility = (_spoofStatus != null && _spoofStatus.State == GpuSpoofState.SpoofedByNovaFsr)
+                ? Visibility.Visible : Visibility.Collapsed;
+            _lcdGpuCycleBtn.Visibility = (_gpus != null && _gpus.Count > 1) ? Visibility.Visible : Visibility.Collapsed;
+
+            // Knob state
+            bool knobFeatureAvail = !((isPatched || isPatchable) && !naaAvail);
+            _knob.SetStateFlags(isPatched, knobFeatureAvail, naaCustom || !isPatchable);
+            if (isPatched && naaActive)
+            {
+                _knob.SetStep(RatioToStep(activeRatio), false, false);
+                UpdateLcdResolutionReadout(RatioToStep(activeRatio));
+            }
+            else
+            {
+                int savedStep = RatioToStep(_settings.GetEffectiveQualityRatio());
+                _knob.SetStep(savedStep, false, false);
+                UpdateLcdResolutionReadout(savedStep);
+            }
+
+            if (isPatched)
+            {
+                _lcdStateDot.Fill = TitaniumPalette.PopOrange;
+                _lcdStateText.Text = GetShortModelLabel(activeMode) + " · 签名临时失效";
+                SetPowerLed(true);
+                _txtPowerLabel.Text = "恢复原版驱动";
+                _btnPower.IsEnabled = !_isBusy;
+            }
+            else if (isPatchable)
+            {
+                _lcdStateDot.Fill = TitaniumPalette.LcdAmber;
+                _lcdStateText.Text = sigValid ? "原版驱动 · 签名完整" : "原版驱动 · 待就绪";
+                SetPowerLed(false);
+                if (selectedMode == Fsr4ModelMode.CybomanExact && cyboAvail)
+                    _txtPowerLabel.Text = "启用 Exact 加速";
+                else if (selectedMode == Fsr4ModelMode.Lite && liteAvail)
+                    _txtPowerLabel.Text = "启用 Lite 加速";
+                else
+                    _txtPowerLabel.Text = "应用原版设置";
+                _btnPower.IsEnabled = !_isBusy;
+            }
+            else
+            {
+                _lcdStateDot.Fill = TitaniumPalette.LcdRed;
+                _lcdStateText.Text = "当前驱动暂未适配";
+                SetPowerLed(false);
+                if (hasPending || bootTaskArmed)
+                {
+                    _txtPowerLabel.Text = "清理保护状态";
+                    _btnPower.IsEnabled = !_isBusy;
+                }
+                else
+                {
+                    _txtPowerLabel.Text = "暂不可启用";
+                    _btnPower.IsEnabled = false;
+                }
+            }
+        }
+
+        private static bool IsAdrenalinBelowMin(string friendlyVer)
+        {
+            if (string.IsNullOrWhiteSpace(friendlyVer)) return false;
+            string[] parts = friendlyVer.Trim().Split('.');
+            if (parts.Length < 2) return false;
+            int maj, min, pat = 0;
+            if (!int.TryParse(parts[0], out maj) || !int.TryParse(parts[1], out min)) return false;
+            if (parts.Length >= 3) int.TryParse(parts[2], out pat);
+            if (maj < 20 || maj > 29) return false;
+            if (maj != 26) return maj < 26;
+            if (min != 10) return min < 10;
+            return pat < 1;
+        }
+
+        // ==================== Read-only Snapshot Hook for Visual Verification ====================
+        internal void ApplyVisualVerificationSnapshot(string gpuName, string driverVer, int outputW, int outputH, Fsr4ModelMode model, int step, bool powered, bool safeFix, bool bootRecover, string overlayKind)
+        {
+            _isPreviewSnapshotMode = true;
+            _snapPowered = powered;
+            _snapModel = model;
+            _snapSafe = safeFix;
+            _snapRecover = bootRecover;
+            _outWidth = outputW;
+            _outHeight = outputH;
+
+            _lcdDeviceName.Text = gpuName;
+            _lcdDriverText.Text = "DRV " + driverVer;
+            _lcdSpoofTag.Visibility = Visibility.Collapsed;
+            _lcdGpuCycleBtn.Visibility = Visibility.Collapsed;
+            _btnModelExact.IsEnabled = true;
+            _btnModelLite.IsEnabled = true;
+            _btnModelDefault.IsEnabled = true;
+            _knob.SetStateFlags(powered, true, true);
+            _knob.SetStep(step, false, false);
+            UpdateDashboardUi();
+
+            if (_txtTdrStatus != null) _txtTdrStatus.Text = "驱动超时：2s（默认）";
+            if (_txtWatermarkStatus != null) _txtWatermarkStatus.Text = "超分模型水印：已关闭";
+            if (_txtWuStatus != null) _txtWuStatus.Text = "Win 驱动自动更新：已拦截";
+            if (_btnToggleWu != null) _btnToggleWu.Content = "恢复默认";
+            if (_txtSpoofStatus != null) _txtSpoofStatus.Text = "原版 · " + gpuName;
+            if (_cmbGpu != null)
+            {
+                _suppressGpuComboEvent = true;
+                try
+                {
+                    _cmbGpu.ItemsSource = new List<AmdGpuInfo>
+                    {
+                        new AmdGpuInfo { DisplayName = gpuName, FriendlyDriverVersion = driverVer, IsLikelyIntegrated = false, Status = "OK" }
+                    };
+                    _cmbGpu.SelectedIndex = 0;
+                }
+                finally { _suppressGpuComboEvent = false; }
+            }
+
+            if (string.IsNullOrEmpty(overlayKind)) CloseOverlaySheet();
+            else if (overlayKind == "compat") OpenCompatSheet();
+            else if (overlayKind == "confirm") OpenApplyConfirmSheet();
+            else if (overlayKind == "risk") OpenRiskSheet(false);
+            else if (overlayKind == "tools") OpenToolsSheet();
+            else if (overlayKind == "logs") OpenLogsSheet();
+            else if (overlayKind == "docs") OpenDocsSheet(1);
+        }
+
+        // ==================== Lifecycle & Core Engine Integration ====================
         private async void OnLoaded(object sender, RoutedEventArgs e)
         {
+            if (_isPreviewSnapshotMode) return;
+
             SelfUpdater.CleanupOldExecutable();
 
             if (DriverEngine.IsRunningFromTempArchive())
@@ -1412,7 +2404,6 @@ namespace NovaFSR
                     "请先解压后运行 · NovaFSR",
                     MessageBoxButton.OK,
                     MessageBoxImage.Warning);
-                _allowDirectExit = true;
                 Close();
                 return;
             }
@@ -1437,57 +2428,20 @@ namespace NovaFSR
 
             if (!_settings.RiskAcknowledged)
             {
-                ShowRiskDisclaimerModal(forceChoice: true);
+                OpenRiskSheet(true);
             }
 
-            // Silent background update check (never pops up unless user clicks)
             var _ = CheckAndShowUpdateAsync(silent: true);
         }
 
-        private void InitTrayAndGameWatcher()
+        private void InitSingleInstanceListener()
         {
-            try
-            {
-                _trayIcon = new Forms.NotifyIcon
-                {
-                    Text = "NovaFSR v" + DriverEngine.AppVersion,
-                    Visible = false
-                };
-                try
-                {
-                    _trayIcon.Icon = System.Drawing.Icon.ExtractAssociatedIcon(DriverEngine.ExePath);
-                }
-                catch { }
-
-                var menu = new Forms.ContextMenuStrip();
-                menu.Items.Add("打开 NovaFSR", null, (s, e) => Dispatcher.BeginInvoke(new Action(RestoreFromTray)));
-                menu.Items.Add("立即恢复原版驱动", null, (s, e) => Dispatcher.BeginInvoke(new Action(async () =>
-                {
-                    RestoreFromTray();
-                    await ExecuteRestoreAsync();
-                })));
-                menu.Items.Add(new Forms.ToolStripSeparator());
-                menu.Items.Add("退出", null, (s, e) => Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    _allowDirectExit = true;
-                    Close();
-                })));
-                _trayIcon.ContextMenuStrip = menu;
-                _trayIcon.DoubleClick += (s, e) => Dispatcher.BeginInvoke(new Action(RestoreFromTray));
-                _trayIcon.BalloonTipClicked += (s, e) => Dispatcher.BeginInvoke(new Action(RestoreFromTray));
-            }
-            catch { }
-
-            _gameWatchTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
-            _gameWatchTimer.Tick += (s, e) => PollGameExitState();
-            _gameWatchTimer.Start();
-
             try
             {
                 _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ActivateEventName);
                 _activateWaitReg = ThreadPool.RegisterWaitForSingleObject(
                     _activateEvent,
-                    (state, timedOut) => Dispatcher.BeginInvoke(new Action(RestoreFromTray)),
+                    (state, timedOut) => Dispatcher.BeginInvoke(new Action(BringToFront)),
                     null, -1, false);
             }
             catch { }
@@ -1498,98 +2452,21 @@ namespace NovaFSR
             return _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Patched;
         }
 
-        private void RestoreFromTray()
+        private void BringToFront()
         {
-            Show();
-            WindowState = WindowState.Normal;
+            if (!IsVisible) Show();
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
             Activate();
-            if (_trayIcon != null) _trayIcon.Visible = false;
-        }
-
-        private void OnWindowClosing(object sender, CancelEventArgs e)
-        {
-            if (!_allowDirectExit && IsCurrentGpuPatched() && _trayIcon != null)
-            {
-                e.Cancel = true;
-                Hide();
-                _trayIcon.Visible = true;
-                _trayIcon.ShowBalloonTip(
-                    4000,
-                    "NovaFSR 仍在托盘守护",
-                    "FSR 4 补丁当前处于生效状态，游玩结束后请双击托盘图标恢复原版驱动。",
-                    Forms.ToolTipIcon.Info);
-            }
         }
 
         private void OnWindowClosed(object sender, EventArgs e)
         {
             try
             {
-                if (_gameWatchTimer != null) _gameWatchTimer.Stop();
                 if (_activateWaitReg != null) { _activateWaitReg.Unregister(null); _activateWaitReg = null; }
                 if (_activateEvent != null) { _activateEvent.Dispose(); _activateEvent = null; }
-                if (_trayIcon != null)
-                {
-                    _trayIcon.Visible = false;
-                    _trayIcon.Dispose();
-                    _trayIcon = null;
-                }
             }
             catch { }
-        }
-
-        private void PollGameExitState()
-        {
-            if (!IsCurrentGpuPatched())
-            {
-                _seenGameRunning = false;
-                _notifiedGameExit = false;
-                return;
-            }
-
-            bool runningNow = false;
-            try
-            {
-                string[] watched = new[] { "DeltaForceClient-Win64-Shipping", "DeltaForceClient" };
-                foreach (string name in watched)
-                {
-                    if (Process.GetProcessesByName(name).Length > 0)
-                    {
-                        runningNow = true;
-                        break;
-                    }
-                }
-            }
-            catch { }
-
-            if (runningNow)
-            {
-                _seenGameRunning = true;
-                _notifiedGameExit = false;
-            }
-            else if (_seenGameRunning && !_notifiedGameExit)
-            {
-                _notifiedGameExit = true;
-                _seenGameRunning = false;
-                Log("检测到游戏已退出，提醒恢复官方原版驱动。");
-                if (_trayIcon != null)
-                {
-                    bool wasVisible = _trayIcon.Visible;
-                    _trayIcon.Visible = true;
-                    _trayIcon.ShowBalloonTip(
-                        5000,
-                        "游戏已退出 · NovaFSR 提醒",
-                        "点击此处返回 NovaFSR 一键恢复官方原版驱动。",
-                        Forms.ToolTipIcon.Warning);
-                    if (!wasVisible && IsVisible)
-                    {
-                        Task.Delay(6000).ContinueWith(_ => Dispatcher.BeginInvoke(new Action(() =>
-                        {
-                            if (_trayIcon != null && IsVisible) _trayIcon.Visible = false;
-                        })));
-                    }
-                }
-            }
         }
 
         private async Task RefreshAllAsync()
@@ -1606,42 +2483,44 @@ namespace NovaFSR
                 _suppressGpuComboEvent = true;
                 try
                 {
-                    _cmbGpu.ItemsSource = null;
-                    _cmbGpu.ItemsSource = _gpus;
-
+                    if (_cmbGpu != null)
+                    {
+                        _cmbGpu.ItemsSource = null;
+                        _cmbGpu.ItemsSource = _gpus;
+                    }
                     AmdGpuInfo pick = null;
                     if (!string.IsNullOrEmpty(_settings.SelectedPnpDeviceId))
                         pick = _gpus.FirstOrDefault(g => string.Equals(g.PnpDeviceId, _settings.SelectedPnpDeviceId, StringComparison.OrdinalIgnoreCase));
                     if (pick == null && _gpus.Count > 0)
                         pick = _gpus[0];
-
                     _selectedGpu = pick;
-                    if (pick != null) _cmbGpu.SelectedItem = pick;
+                    if (_cmbGpu != null && pick != null) _cmbGpu.SelectedItem = pick;
                 }
-                finally
-                {
-                    _suppressGpuComboEvent = false;
-                }
+                finally { _suppressGpuComboEvent = false; }
 
                 bool isSelPatched = _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Patched;
                 _hasRecoverableBackup = isSelPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(_selectedGpu));
                 _spoofStatus = _selectedGpu != null ? await Task.Run(() => GpuSpoofEngine.InspectGpu(_selectedGpu)) : null;
 
-                _txtWuStatus.Text = wu.WuDriverUpdatesBlocked
-                    ? "Win 自动更新驱动：已拦截"
-                    : "Win 自动更新驱动：未拦截（建议禁止）";
-                _txtWuStatus.Foreground = wu.WuDriverUpdatesBlocked ? _greenFg : _amberFg;
-                _btnToggleWu.Content = wu.WuDriverUpdatesBlocked ? "恢复默认" : "禁止更新";
-                _btnToggleWu.Tag = wu.WuDriverUpdatesBlocked;
+                if (_txtWuStatus != null)
+                {
+                    _txtWuStatus.Text = wu.WuDriverUpdatesBlocked
+                        ? "Win 驱动自动更新：已拦截"
+                        : "Win 驱动自动更新：未拦截";
+                    _btnToggleWu.Content = wu.WuDriverUpdatesBlocked ? "恢复默认" : "禁止更新";
+                    _btnToggleWu.Tag = wu.WuDriverUpdatesBlocked;
+                }
 
-                bool tdrExtended = tdr >= 8;
-                _txtTdrStatus.Text = string.Format("驱动超时：{0}s", tdr);
-                _btnToggleTdr.Content = tdrExtended ? "恢复默认" : "放宽至 8s";
-                _btnToggleTdr.Tag = tdrExtended;
+                if (_txtTdrStatus != null)
+                {
+                    bool tdrExtended = tdr >= 8;
+                    _txtTdrStatus.Text = string.Format("驱动超时：{0}s", tdr);
+                    _btnToggleTdr.Content = tdrExtended ? "恢复默认" : "放宽至 8s";
+                    _btnToggleTdr.Tag = tdrExtended;
+                }
 
                 UpdateWatermarkUi(wmEnabled);
-
-                UpdateHeroUi();
+                UpdateDashboardUi();
                 UpdateSpoofUi();
                 Log(string.Format("环境刷新完成：检测到 {0} 张 AMD 显卡。", _gpus.Count));
             }
@@ -1657,65 +2536,130 @@ namespace NovaFSR
 
         private void UpdateSpoofUi()
         {
-            if (_spoofPill == null || _txtSpoofInfo == null) return;
-
+            if (_txtSpoofStatus == null) return;
             var st = _spoofStatus;
             if (st == null)
             {
-                _spoofPill.Background = _redBg;
-                _spoofPillText.Foreground = _redFg;
-                _spoofPillText.Text = "未检测到";
-                _txtSpoofInfo.Text = "未检测到可修改的 AMD 独立显卡";
-                _txtSpoofInfo.Foreground = _textSecondary;
+                _txtSpoofStatus.Text = "未检测到可修改的 AMD 独立显卡";
                 _btnSpoofApply.Visibility = Visibility.Visible;
                 _btnSpoofApply.IsEnabled = false;
                 _btnSpoofRestore.Visibility = Visibility.Collapsed;
                 return;
             }
-
-            _txtSpoofInfo.Text = st.Summary;
-
+            _txtSpoofStatus.Text = st.Summary;
             switch (st.State)
             {
                 case GpuSpoofState.Original:
-                    _spoofPill.Background = _greenBg;
-                    _spoofPillText.Foreground = _greenFg;
-                    _spoofPillText.Text = "原版";
-                    _txtSpoofInfo.Foreground = _textSecondary;
                     _btnSpoofApply.Visibility = Visibility.Visible;
                     _btnSpoofApply.IsEnabled = !_isBusy && st.CanSpoof;
                     _btnSpoofRestore.Visibility = Visibility.Collapsed;
                     break;
-
                 case GpuSpoofState.SpoofedByNovaFsr:
-                    _spoofPill.Background = _amberBg;
-                    _spoofPillText.Foreground = _amberFg;
-                    _spoofPillText.Text = "已改为 RX 560";
-                    _txtSpoofInfo.Foreground = _amberFg;
                     _btnSpoofApply.Visibility = Visibility.Collapsed;
                     _btnSpoofRestore.Visibility = Visibility.Visible;
                     _btnSpoofRestore.IsEnabled = !_isBusy && st.CanRestore;
                     break;
-
-                case GpuSpoofState.ModifiedExternally:
-                    _spoofPill.Background = _redBg;
-                    _spoofPillText.Foreground = _redFg;
-                    _spoofPillText.Text = "外部已修改";
-                    _txtSpoofInfo.Foreground = _amberFg;
-                    _btnSpoofApply.Visibility = Visibility.Visible;
-                    _btnSpoofApply.IsEnabled = false;
-                    _btnSpoofRestore.Visibility = Visibility.Collapsed;
-                    break;
-
                 default:
-                    _spoofPill.Background = _bgInner;
-                    _spoofPillText.Foreground = _textMuted;
-                    _spoofPillText.Text = "已跳过";
-                    _txtSpoofInfo.Foreground = _textMuted;
                     _btnSpoofApply.Visibility = Visibility.Visible;
                     _btnSpoofApply.IsEnabled = false;
                     _btnSpoofRestore.Visibility = Visibility.Collapsed;
                     break;
+            }
+        }
+
+        private async Task ExecuteApplyAsync()
+        {
+            if (_selectedGpu == null) return;
+            SetBusy(true);
+            try
+            {
+                bool enableBoot = _settings.EnableBootSelfHeal;
+                bool enableCrashFix = _settings.EnableDeltaForceCrashFix;
+                float qualityRatio = _knob.Ratio;
+                bool enableQualityNativeAa = qualityRatio <= 1.01f;
+                Fsr4ModelMode modelMode = _settings.GetEffectiveModelMode();
+                var gpu = _selectedGpu;
+
+                Log(string.Format("正在备份原版驱动并应用 {0} · {1:0.0}×（防闪退={2}，自愈={3}）...",
+                    GetShortModelLabel(modelMode), qualityRatio, enableCrashFix, enableBoot));
+                var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix, modelMode == Fsr4ModelMode.Lite, modelMode, enableQualityNativeAa, qualityRatio));
+                if (!res.Success)
+                {
+                    ShowOperationError("启用失败", res);
+                }
+                else
+                {
+                    Log(res.Message);
+                    string hint = "";
+                    if (modelMode == Fsr4ModelMode.CybomanExact || modelMode == Fsr4ModelMode.Lite)
+                        hint += "\n\n首次切换建议在「工具」中清理 AMD 着色器缓存后进游戏。";
+                    if (qualityRatio < 1.495f)
+                        hint += string.Format("\n\n游戏内选「质量优先」即按 {0:0.00}× 渲染；可切一次 FSR 档位并开启水印核验。", qualityRatio);
+                    MessageBox.Show(this, res.Message + hint, "NovaFSR · 启用成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                await RefreshAllAsync();
+            }
+            finally
+            {
+                SetBusy(false);
+                UpdateDashboardUi();
+            }
+        }
+
+        private async Task ExecuteRestoreAsync()
+        {
+            SetBusy(true);
+            try
+            {
+                Log("正在恢复官方原版驱动与原始系统权限...");
+                var res = await Task.Run(() => DriverEngine.RestoreOriginal(false, 3));
+                if (!res.Success)
+                {
+                    if (_selectedGpu != null && res.Message != null && res.Message.Contains("原版备份文件"))
+                    {
+                        Log("错误：" + res.Message.Replace("\n", " "));
+                        var pickAsk = MessageBox.Show(this,
+                            res.Message + "\n\n是否手动选择一个原版 amdxcffx64.dll 备份文件进行恢复？",
+                            "恢复失败 · 手动选择备份", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                        if (pickAsk == MessageBoxResult.Yes)
+                        {
+                            using (var ofd = new Forms.OpenFileDialog
+                            {
+                                Title = "选择原版 amdxcffx64.dll 或旧版备份文件",
+                                Filter = "AMD FSR 原版备份|amdxcffx64*.dll|所有 DLL 文件|*.dll"
+                            })
+                            {
+                                if (ofd.ShowDialog() == Forms.DialogResult.OK)
+                                {
+                                    var gpu = _selectedGpu;
+                                    string chosen = ofd.FileName;
+                                    var manualRes = await Task.Run(() => DriverEngine.RestoreFromManualBackupFile(gpu, chosen, 3));
+                                    if (!manualRes.Success) ShowOperationError("手动恢复失败", manualRes);
+                                    else
+                                    {
+                                        Log(manualRes.Message);
+                                        MessageBox.Show(this, manualRes.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        ShowOperationError("恢复失败", res);
+                    }
+                }
+                else
+                {
+                    Log(res.Message);
+                    MessageBox.Show(this, res.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                await RefreshAllAsync();
+            }
+            finally
+            {
+                SetBusy(false);
+                UpdateDashboardUi();
             }
         }
 
@@ -1728,10 +2672,9 @@ namespace NovaFSR
                 MessageBox.Show(this, st.Summary, "显卡型号修改 · 提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-
             string hwName = st != null && !string.IsNullOrWhiteSpace(st.OriginalHardwareName) ? st.OriginalHardwareName : _selectedGpu.DisplayName;
             var confirm = MessageBox.Show(this,
-                string.Format("将把当前独显「{0}」修改为「{1}」。\n\n仅修改所选 AMD 独显，不会影响核显或虚拟显卡。是否继续？",
+                string.Format("将把当前独显「{0}」修改为「{1}」。\n\n仅修改所选 AMD 独显，不影响核显或虚拟显卡。是否继续？",
                     hwName, GpuSpoofEngine.DefaultSpoofTargetName),
                 "确认修改显卡型号 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (confirm != MessageBoxResult.Yes) return;
@@ -1752,19 +2695,13 @@ namespace NovaFSR
                     string action = ShowGpuSpoofEffectModal("修改成功 · NovaFSR", res.Message, heavyProcs);
                     if (action == "reboot")
                     {
-                        var rb = MessageBox.Show(this,
-                            "即将重启电脑使显卡型号修改生效，请确认已保存所有工作。\n\n是否立即重启？",
+                        var rb = MessageBox.Show(this, "即将重启电脑使显卡型号修改生效，请确认已保存工作。\n\n是否立即重启？",
                             "确认重启 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
-                        if (rb == MessageBoxResult.Yes)
-                            GpuSpoofEngine.RebootComputer();
+                        if (rb == MessageBoxResult.Yes) GpuSpoofEngine.RebootComputer();
                     }
                     else if (action == "hotreload")
                     {
                         await ExecuteRestartGpuCoreAsync(gpu.PnpDeviceId);
-                    }
-                    else
-                    {
-                        Log("已保存显卡型号修改，手动重启电脑后稳定生效。");
                     }
                 }
                 await RefreshAllAsync();
@@ -1797,19 +2734,13 @@ namespace NovaFSR
                     string action = ShowGpuSpoofEffectModal("还原成功 · NovaFSR", res.Message, heavyProcs);
                     if (action == "reboot")
                     {
-                        var rb = MessageBox.Show(this,
-                            "即将重启电脑使显卡型号还原生效，请确认已保存所有工作。\n\n是否立即重启？",
+                        var rb = MessageBox.Show(this, "即将重启电脑使显卡型号还原生效，请确认已保存工作。\n\n是否立即重启？",
                             "确认重启 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
-                        if (rb == MessageBoxResult.Yes)
-                            GpuSpoofEngine.RebootComputer();
+                        if (rb == MessageBoxResult.Yes) GpuSpoofEngine.RebootComputer();
                     }
                     else if (action == "hotreload" && !string.IsNullOrEmpty(pnpId))
                     {
                         await ExecuteRestartGpuCoreAsync(pnpId);
-                    }
-                    else
-                    {
-                        Log("已保存显卡型号还原，手动重启电脑后稳定生效。");
                     }
                 }
                 await RefreshAllAsync();
@@ -1821,185 +2752,6 @@ namespace NovaFSR
             }
         }
 
-        private string ShowGpuSpoofEffectModal(string title, string resultMessage, List<string> heavyProcs)
-        {
-            string chosen = "later";
-            var dlg = new Window
-            {
-                Title = title,
-                Owner = this,
-                Width = 500,
-                SizeToContent = SizeToContent.Height,
-                ResizeMode = ResizeMode.NoResize,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Background = _bgCanvas,
-                Foreground = _textPrimary,
-                FontFamily = FontFamily
-            };
-            dlg.SourceInitialized += (s, e) => NativeWin32.ApplySteamDarkWindowStyle(new WindowInteropHelper(dlg).Handle);
-
-            var root = new StackPanel { Margin = new Thickness(22, 18, 22, 20) };
-            root.Children.Add(new TextBlock
-            {
-                Text = resultMessage,
-                FontSize = 14.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = _greenFg,
-                TextWrapping = TextWrapping.Wrap
-            });
-
-            root.Children.Add(new TextBlock
-            {
-                Text = "推荐重启电脑生效（最稳定，不会出现长时间黑屏）。\n\n「热重载显卡驱动」会执行内核级卸载并重建整张 AMD 独显：在高刷/DSC/HDR/多屏、双显卡切换或后台运行动态壁纸/录屏/浏览器时，可能黑屏 10~30 秒甚至更久；若黑屏无反应可尝试按 Win+Ctrl+Shift+B 唤醒。",
-                FontSize = 12,
-                Foreground = _textSecondary,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 10, 0, 0)
-            });
-
-            if (heavyProcs != null && heavyProcs.Count > 0)
-            {
-                var warnBox = new Border
-                {
-                    Background = _amberBg,
-                    BorderBrush = BrushHex("#5C4620"),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(5),
-                    Padding = new Thickness(10, 8, 10, 8),
-                    Margin = new Thickness(0, 10, 0, 0)
-                };
-                warnBox.Child = new TextBlock
-                {
-                    Text = "检测到高占用 GPU 程序正在运行：" + string.Join("、", heavyProcs.ToArray()) + "\n建议直接重启电脑，或先退出上述程序后再尝试热重载。",
-                    FontSize = 11.5,
-                    Foreground = _amberFg,
-                    TextWrapping = TextWrapping.Wrap
-                };
-                root.Children.Add(warnBox);
-            }
-
-            if (IsCurrentGpuPatched() && DriverEngine.IsBootRecoveryTaskArmed())
-            {
-                root.Children.Add(new TextBlock
-                {
-                    Text = "提示：当前 FSR 4 补丁处于开启状态，重启电脑会触发开机自愈自动还原补丁（不会还原显卡型号伪装）。",
-                    FontSize = 11.5,
-                    Foreground = _cyanFg,
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 10, 0, 0)
-                });
-            }
-
-            var btnRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 16, 0, 0)
-            };
-
-            var btnHotReload = CreateSubtleButton("热重载显卡驱动", 116, 32);
-            btnHotReload.Margin = new Thickness(0, 0, 8, 0);
-            btnHotReload.Click += (s, e) => { chosen = "hotreload"; dlg.Close(); };
-
-            var btnReboot = CreateSubtleButton("立即重启电脑", 104, 32);
-            btnReboot.Margin = new Thickness(0, 0, 8, 0);
-            btnReboot.Click += (s, e) => { chosen = "reboot"; dlg.Close(); };
-
-            var btnLater = CreateGradientButton("稍后手动重启（推荐）", 148, 32, _steamGreenGrad, _steamGreenHover);
-            btnLater.Click += (s, e) => { chosen = "later"; dlg.Close(); };
-
-            btnRow.Children.Add(btnHotReload);
-            btnRow.Children.Add(btnReboot);
-            btnRow.Children.Add(btnLater);
-            root.Children.Add(btnRow);
-
-            dlg.Content = root;
-            dlg.ShowDialog();
-            return chosen;
-        }
-
-        private bool ShowMigrateOldVersionModal(ExistingInstallInfo olderInstall)
-        {
-            bool startedMigration = false;
-            var dlg = new Window
-            {
-                Title = "检测到旧版本 · NovaFSR",
-                Owner = this,
-                Width = 500,
-                SizeToContent = SizeToContent.Height,
-                ResizeMode = ResizeMode.NoResize,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Background = _bgCanvas,
-                Foreground = _textPrimary,
-                FontFamily = FontFamily
-            };
-            dlg.SourceInitialized += (s, e) => NativeWin32.ApplySteamDarkWindowStyle(new WindowInteropHelper(dlg).Handle);
-
-            var root = new StackPanel { Margin = new Thickness(22, 18, 22, 20) };
-            root.Children.Add(new TextBlock
-            {
-                Text = string.Format("检测到旧版本：v{0} → v{1}", olderInstall.Version, DriverEngine.AppVersion),
-                FontSize = 16.5,
-                FontWeight = FontWeights.Bold,
-                Foreground = _greenFg
-            });
-            root.Children.Add(new TextBlock
-            {
-                Text = string.Format("来源：{0}\n旧版本位置：{1}\n\n是否自动用当前新版覆盖旧版本目录（同时保留原版驱动备份、同步 cyboman_exact.pak），并从原目录重启？",
-                    olderInstall.Source, olderInstall.ExePath),
-                FontSize = 12,
-                Foreground = _textSecondary,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 8, 0, 10)
-            });
-
-            var chkShortcut = new CheckBox
-            {
-                Content = "覆盖后自动创建/更新桌面快捷方式（NovaFSR）",
-                IsChecked = true,
-                Foreground = _textPrimary,
-                FontSize = 12,
-                Margin = new Thickness(0, 2, 0, 0)
-            };
-            root.Children.Add(chkShortcut);
-
-            var btnRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 16, 0, 0)
-            };
-
-            var btnKeep = CreateSubtleButton("仅在当前目录运行", 126, 32);
-            btnKeep.Margin = new Thickness(0, 0, 8, 0);
-            btnKeep.Click += (s, e) => dlg.Close();
-
-            var btnOverwrite = CreateGradientButton("立即覆盖旧版本并重启（推荐）", 198, 32, _steamGreenGrad, _steamGreenHover);
-            btnOverwrite.Click += (s, e) =>
-            {
-                bool ensureSc = chkShortcut.IsChecked == true;
-                var res = SelfUpdater.LaunchOverwriteExistingInstall(olderInstall.ExePath, ensureSc);
-                if (!res.Success)
-                {
-                    MessageBox.Show(dlg, res.Message, "覆盖升级失败 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-                Log(res.Message);
-                startedMigration = true;
-                _allowDirectExit = true;
-                dlg.Close();
-                Application.Current.Shutdown();
-            };
-
-            btnRow.Children.Add(btnKeep);
-            btnRow.Children.Add(btnOverwrite);
-            root.Children.Add(btnRow);
-
-            dlg.Content = root;
-            dlg.ShowDialog();
-            return startedMigration;
-        }
-
         private async Task ExecuteRestartGpuCoreAsync(string pnpDeviceId)
         {
             Log("正在重载 AMD 独显驱动...");
@@ -2007,649 +2759,9 @@ namespace NovaFSR
             Log(res.Message);
             if (!res.Success || res.Message.Contains("重启电脑"))
             {
-                string extraWarn = IsCurrentGpuPatched() && DriverEngine.IsBootRecoveryTaskArmed()
-                    ? "\n\n提示：当前 FSR 4 补丁处于开启状态，重启电脑会触发开机自愈自动还原补丁。"
-                    : "";
-                var rb = MessageBox.Show(this,
-                    res.Message + extraWarn + "\n\n是否立即重启电脑？",
+                var rb = MessageBox.Show(this, res.Message + "\n\n是否立即重启电脑？",
                     "显卡驱动重载提示 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-                if (rb == MessageBoxResult.Yes)
-                {
-                    GpuSpoofEngine.RebootComputer();
-                }
-            }
-        }
-
-        // ==================== One-Click Client Upgrade ====================
-        private async Task CheckAndShowUpdateAsync(bool silent)
-        {
-            if (!silent)
-            {
-                _btnCheckUpdate.IsEnabled = false;
-                _btnCheckUpdate.Content = "检查中...";
-            }
-
-            try
-            {
-                var info = await Task.Run(() => SelfUpdater.CheckForUpdates());
-                if (info.Success)
-                {
-                    _cachedUpdate = info;
-                    if (info.HasUpdate)
-                    {
-                        _btnCheckUpdate.Content = "升级 v" + info.LatestVersion;
-                        _btnCheckUpdate.Foreground = _greenFg;
-                        _btnCheckUpdate.BorderBrush = _greenFg;
-                        Log("发现新版本：NovaFSR v" + info.LatestVersion + "（点击顶部按钮可一键升级）。");
-                    }
-                    else
-                    {
-                        _btnCheckUpdate.Content = "检查更新";
-                        _btnCheckUpdate.Foreground = _textPrimary;
-                        _btnCheckUpdate.BorderBrush = _borderHair;
-                    }
-                }
-
-                if (silent) return;
-
-                if (!info.Success)
-                {
-                    var open = MessageBox.Show(this,
-                        info.ErrorMessage + "\n\n是否打开 GitHub Releases 页面手动查看？",
-                        "检查更新失败 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-                    if (open == MessageBoxResult.Yes)
-                    {
-                        try { Process.Start(info.ReleasePageUrl); } catch { }
-                    }
-                    return;
-                }
-
-                if (!info.HasUpdate)
-                {
-                    if (!DriverEngine.IsValidCybomanPakFile(DriverEngine.CybomanExactPakPath))
-                    {
-                        var dl = MessageBox.Show(this,
-                            "当前已是最新版本（v" + DriverEngine.AppVersion + "），但程序目录缺少 cyboman_exact.pak 加速差量包，是否立即自动从 GitHub Release 下载补全？",
-                            "补全加速差量包 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
-                        if (dl == MessageBoxResult.Yes)
-                        {
-                            _btnCheckUpdate.Content = "补全中...";
-                            Log("开始从 GitHub Release 自动下载补全 cyboman_exact.pak...");
-                            var pakRes = await Task.Run(() => SelfUpdater.DownloadMissingPak(info, pct =>
-                                Dispatcher.BeginInvoke(new Action(() => _btnCheckUpdate.Content = "补全 " + pct + "%"))));
-                            if (pakRes.Success)
-                            {
-                                Log(pakRes.Message);
-                                await RefreshAllAsync();
-                                MessageBox.Show(this, pakRes.Message, "补全成功 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
-                            }
-                            else
-                            {
-                                Log("补全 cyboman_exact.pak 失败：" + pakRes.Message);
-                                MessageBox.Show(this, pakRes.Message, "补全失败 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
-                            }
-                        }
-                        return;
-                    }
-                    MessageBox.Show(this,
-                        "当前已是最新版本（v" + DriverEngine.AppVersion + "）。",
-                        "检查更新 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
-                    return;
-                }
-
-                ShowUpdateModal(info);
-            }
-            finally
-            {
-                if (!silent)
-                {
-                    _btnCheckUpdate.IsEnabled = true;
-                    if (_cachedUpdate == null || !_cachedUpdate.HasUpdate)
-                        _btnCheckUpdate.Content = "检查更新";
-                }
-            }
-        }
-
-        private void ShowUpdateModal(UpdateCheckResult info)
-        {
-            var dlg = new Window
-            {
-                Title = "发现新版本 · NovaFSR",
-                Owner = this,
-                Width = 480,
-                SizeToContent = SizeToContent.Height,
-                ResizeMode = ResizeMode.NoResize,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Background = _bgCanvas,
-                Foreground = _textPrimary,
-                FontFamily = FontFamily
-            };
-            dlg.SourceInitialized += (s, e) => NativeWin32.ApplySteamDarkWindowStyle(new WindowInteropHelper(dlg).Handle);
-
-            var root = new StackPanel { Margin = new Thickness(22, 18, 22, 20) };
-            root.Children.Add(new TextBlock
-            {
-                Text = string.Format("NovaFSR v{0} → v{1}", DriverEngine.AppVersion, info.LatestVersion),
-                FontSize = 17,
-                FontWeight = FontWeights.Bold,
-                Foreground = _greenFg
-            });
-            root.Children.Add(new TextBlock
-            {
-                Text = IsCurrentGpuPatched()
-                    ? "原地一键升级，无需卸载旧版本；当前原版驱动备份保存在系统目录，升级过程完全保留。"
-                    : "原地一键升级，无需卸载旧版本，原版驱动备份与配置将完整保留。",
-                FontSize = 12,
-                Foreground = _textSecondary,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 4, 0, 12)
-            });
-
-            string notes = info.ReleaseNotes ?? "";
-            if (notes.Length > 900) notes = notes.Substring(0, 900) + "...";
-            var notesBox = new TextBox
-            {
-                Text = notes,
-                IsReadOnly = true,
-                Height = 140,
-                TextWrapping = TextWrapping.Wrap,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Background = _bgInner,
-                Foreground = _textPrimary,
-                BorderBrush = _borderHair,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 8, 10, 8),
-                FontSize = 12
-            };
-            root.Children.Add(notesBox);
-
-            var chkShortcut = new CheckBox
-            {
-                Content = "升级后自动创建/更新桌面快捷方式（NovaFSR）",
-                IsChecked = true,
-                Foreground = _textPrimary,
-                FontSize = 12,
-                Margin = new Thickness(0, 10, 0, 0)
-            };
-            root.Children.Add(chkShortcut);
-
-            var txtProg = new TextBlock
-            {
-                Text = "",
-                FontSize = 11.5,
-                Foreground = _cyanFg,
-                Margin = new Thickness(0, 10, 0, 0),
-                Visibility = Visibility.Collapsed
-            };
-            root.Children.Add(txtProg);
-
-            var btnRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 14, 0, 0)
-            };
-
-            var btnWeb = CreateSubtleButton("打开发布页", 96, 32);
-            btnWeb.Margin = new Thickness(0, 0, 8, 0);
-            btnWeb.Click += (s, e) => { try { Process.Start(info.ReleasePageUrl); } catch { } };
-
-            var btnCancel = CreateSubtleButton("稍后", 76, 32);
-            btnCancel.Margin = new Thickness(0, 0, 8, 0);
-            btnCancel.Click += (s, e) => dlg.Close();
-
-            var btnUpgrade = CreateGradientButton("立即一键升级", 122, 32, _steamGreenGrad, _steamGreenHover);
-            btnUpgrade.Click += async (s, e) =>
-            {
-                bool ensureSc = chkShortcut.IsChecked == true;
-                chkShortcut.IsEnabled = false;
-                btnUpgrade.IsEnabled = false;
-                btnCancel.IsEnabled = false;
-                btnWeb.IsEnabled = false;
-                txtProg.Visibility = Visibility.Visible;
-                txtProg.Text = "正在下载新版本安装包 (0%)...";
-
-                var res = await Task.Run(() => SelfUpdater.DownloadAndLaunchUpgrade(info, pct =>
-                {
-                    Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        txtProg.Text = pct < 100
-                            ? string.Format("正在下载新版本安装包 ({0}%)...", pct)
-                            : "下载完成，正在校验并启动原地替换...";
-                    }));
-                }, ensureSc));
-
-                if (!res.Success)
-                {
-                    txtProg.Foreground = _redFg;
-                    txtProg.Text = res.Message;
-                    chkShortcut.IsEnabled = true;
-                    btnUpgrade.IsEnabled = true;
-                    btnCancel.IsEnabled = true;
-                    btnWeb.IsEnabled = true;
-                }
-                else
-                {
-                    Log(res.Message);
-                    _allowDirectExit = true;
-                    dlg.Close();
-                    Application.Current.Shutdown();
-                }
-            };
-
-            btnRow.Children.Add(btnWeb);
-            btnRow.Children.Add(btnCancel);
-            btnRow.Children.Add(btnUpgrade);
-            root.Children.Add(btnRow);
-
-            dlg.Content = root;
-            dlg.ShowDialog();
-        }
-
-        private void UpdateHeroUi()
-        {
-            var state = DriverEngine.LoadState();
-            bool bootTaskArmed = DriverEngine.IsBootRecoveryTaskArmed();
-
-            if (_selectedGpu == null)
-            {
-                SetHeroStatus("未检测到显卡", _redBg, _redFg, "未找到可用的 AMD 显卡设备");
-                _gpuMetaLine.Text = "请确认已安装 AMD Radeon 显卡及官方驱动。";
-                _dllMetaLine.Text = "";
-                _bootStateCaption.Text = "";
-                _btnApplyPatch.Visibility = Visibility.Visible;
-                _btnApplyPatch.IsEnabled = false;
-                _btnRestorePatch.Visibility = Visibility.Collapsed;
-                return;
-            }
-
-            var g = _selectedGpu;
-            bool isPatched = g.Scan != null && g.Scan.State == PatchScanState.Patched;
-            bool isPatchable = g.Scan != null && g.Scan.State == PatchScanState.OriginalPatchable;
-            bool sigValid = g.Signature != null && g.Signature.IsValid;
-
-            bool hasPending = state != null && state.PendingRecovery;
-            if (hasPending && isPatched)
-            {
-                _recoveryBanner.Visibility = Visibility.Visible;
-                _recoveryBannerText.Text = "驱动当前处于补丁态，游玩结束后请点击恢复原版驱动。";
-            }
-            else if (isPatched && !hasPending)
-            {
-                _recoveryBanner.Visibility = Visibility.Visible;
-                _recoveryBannerText.Text = _hasRecoverableBackup
-                    ? "驱动处于补丁态（已自动关联本地原版备份），点击右侧可恢复官方原版。"
-                    : "驱动处于补丁态，但未找到本地原版备份；请用原目录打开或覆盖安装官方 AMD 驱动恢复。";
-            }
-            else if (hasPending && !isPatched && sigValid)
-            {
-                _recoveryBanner.Visibility = Visibility.Visible;
-                _recoveryBannerText.Text = "检测到显卡驱动已更新为官方原版，点击右侧可清理旧状态。";
-            }
-            else
-            {
-                _recoveryBanner.Visibility = Visibility.Collapsed;
-            }
-
-            bool liteAvail = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
-            bool liteActive = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched;
-            bool cyboAvail = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.Available;
-            bool cyboActive = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.AlreadyPatched;
-            bool naaAvail = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.Available;
-            bool naaActive = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.AlreadyPatched;
-            Fsr4ModelMode selectedMode = GetSelectedModelModeFromUi();
-
-            if (_chkQualityNativeAa != null)
-            {
-                if (g.Scan != null && (isPatched || isPatchable) && !naaAvail)
-                {
-                    _chkQualityNativeAa.IsEnabled = false;
-                    _chkQualityNativeAa.Content = "质量优先强制 1.0x Native AA（当前驱动暂未适配）";
-                }
-                else
-                {
-                    _chkQualityNativeAa.IsEnabled = true;
-                    _chkQualityNativeAa.Content = "质量优先强制 1.0x Native AA（等效 DLAA）";
-                }
-            }
-
-            if (isPatched)
-            {
-                bool cfActive = g.Scan != null && g.Scan.CrashFix != null && g.Scan.CrashFix.AlreadyPatched;
-                Fsr4ModelMode activeMode = cyboActive ? Fsr4ModelMode.CybomanExact : (liteActive ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
-
-                string pillLabel;
-                string heroHeadline;
-                if (cyboActive && cfActive)
-                {
-                    pillLabel = "Exact+防闪退生效";
-                    heroHeadline = "Cyboman Exact 加速与三角洲防闪退已启用";
-                }
-                else if (cyboActive)
-                {
-                    pillLabel = "Exact 加速生效";
-                    heroHeadline = "Cyboman Exact 原版画质加速已启用";
-                }
-                else if (liteActive && cfActive)
-                {
-                    pillLabel = "Lite+防闪退生效";
-                    heroHeadline = "FSR 4.1.2 Lite 与三角洲防闪退已启用";
-                }
-                else if (liteActive)
-                {
-                    pillLabel = "Lite 补丁生效";
-                    heroHeadline = "FSR 4.1.2 Lite 高性能补丁已启用";
-                }
-                else if (cfActive)
-                {
-                    pillLabel = "补丁+防闪退生效";
-                    heroHeadline = "FSR 4 与三角洲防闪退已启用";
-                }
-                else
-                {
-                    pillLabel = "补丁生效中";
-                    heroHeadline = "FSR 4 补丁已启用（未含防闪退修复）";
-                }
-
-                if (naaActive)
-                    heroHeadline += " + 1.0x Native AA";
-
-                SetHeroStatus(pillLabel, _amberBg, _amberFg, heroHeadline);
-                _btnApplyPatch.Visibility = Visibility.Collapsed;
-                _btnRestorePatch.Visibility = Visibility.Visible;
-                _btnRestorePatch.Content = "恢复原版驱动";
-                _btnRestorePatch.IsEnabled = !_isBusy;
-
-                if ((hasPending || _hasRecoverableBackup) && selectedMode != activeMode)
-                {
-                    _recoveryBanner.Visibility = Visibility.Visible;
-                    _recoveryBannerText.Text = string.Format("已选择「{0}」，请先点击右侧恢复原版驱动，再重新启用即可切换生效。", GetModelModeLabel(selectedMode));
-                }
-                else if (!cfActive && hasPending)
-                {
-                    _recoveryBanner.Visibility = Visibility.Visible;
-                    _recoveryBannerText.Text = "检测到旧版补丁（未含三角洲防闪退修复），请先恢复原版后再重新启用。";
-                }
-                else if (_recoveryBanner.Visibility != Visibility.Visible && (hasPending || _hasRecoverableBackup) && naaAvail && _chkQualityNativeAa != null && (_chkQualityNativeAa.IsChecked == true) != naaActive)
-                {
-                    _recoveryBanner.Visibility = Visibility.Visible;
-                    _recoveryBannerText.Text = "已更改「质量优先 1.0x Native AA」开关，请先点击右侧恢复原版驱动，再重新启用即可生效。";
-                }
-            }
-            else if (isPatchable)
-            {
-                SetHeroStatus("官方原版", _greenBg, _greenFg, sigValid ? "官方原版驱动（签名完整）" : "原版驱动已就绪");
-                _btnApplyPatch.Visibility = Visibility.Visible;
-                if (selectedMode == Fsr4ModelMode.CybomanExact && cyboAvail)
-                    _btnApplyPatch.Content = "启用 Exact 加速";
-                else if (selectedMode == Fsr4ModelMode.Lite && liteAvail)
-                    _btnApplyPatch.Content = "启用 FSR 4 Lite";
-                else
-                    _btnApplyPatch.Content = "启用 FSR 4 补丁";
-                _btnApplyPatch.IsEnabled = !_isBusy;
-                _btnRestorePatch.Visibility = Visibility.Collapsed;
-            }
-            else
-            {
-                SetHeroStatus("暂未适配", _redBg, _redFg, "当前驱动未匹配唯一特征");
-                if (hasPending || bootTaskArmed)
-                {
-                    _btnApplyPatch.Visibility = Visibility.Collapsed;
-                    _btnRestorePatch.Visibility = Visibility.Visible;
-                    _btnRestorePatch.Content = "清理保护状态";
-                    _btnRestorePatch.IsEnabled = !_isBusy;
-                }
-                else
-                {
-                    _btnApplyPatch.Visibility = Visibility.Visible;
-                    _btnApplyPatch.Content = "暂不可启用";
-                    _btnApplyPatch.IsEnabled = false;
-                    _btnRestorePatch.Visibility = Visibility.Collapsed;
-                }
-            }
-
-            bool isRx9000 = DriverEngine.IsRdna4Rx9000Gpu(g);
-            if (_rbModelLite != null)
-            {
-                if (g.Scan != null && (isPatched || isPatchable) && !liteAvail)
-                    _rbModelLite.Content = "FSR 4.1.2 Lite（当前驱动未包含）";
-                else if (isRx9000)
-                    _rbModelLite.Content = "FSR 4.1.2 Lite（仅 6 / 7000 系有效 · 9000 系不推荐）";
-                else
-                    _rbModelLite.Content = "FSR 4.1.2 Lite（仅 6 / 7000 系有效 · 极限提帧）";
-            }
-            if (_rbModelCybomanExact != null)
-            {
-                bool cyboSelectable = cyboAvail || cyboActive;
-                _rbModelCybomanExact.IsEnabled = cyboSelectable;
-                if (!cyboSelectable && _rbModelCybomanExact.IsChecked == true && _rbModelDefault != null)
-                {
-                    _rbModelDefault.IsChecked = true;
-                    selectedMode = Fsr4ModelMode.Default;
-                }
-                _rbModelCybomanExact.Content = cyboSelectable
-                    ? "Cyboman Exact（全系无损画质提帧 · 推荐）"
-                    : "Cyboman Exact（全系无损画质提帧 · 当前不可用）";
-            }
-            if (_txtModelHint != null)
-            {
-                var cybo = g.Scan != null ? g.Scan.CybomanExact : null;
-                _txtModelHint.Foreground = _textSecondary;
-                if (isRx9000)
-                {
-                    if (selectedMode == Fsr4ModelMode.Lite)
-                    {
-                        _txtModelHint.Foreground = _amberFg;
-                        _txtModelHint.Text = "RX 9000 原生 FP8 更快更清晰，Lite 仅对 6/7000 系有效，请改选 Exact 或标准版。";
-                    }
-                    else if (selectedMode == Fsr4ModelMode.CybomanExact)
-                    {
-                        _txtModelHint.Text = "RX 9000 全系无损提帧（FP8 · 水印 FS4C），首次启用建议清理着色器缓存。";
-                    }
-                    else if (cybo != null && !cybo.PakPresent)
-                    {
-                        _txtModelHint.Text = "缺少 cyboman_exact.pak（点顶部「检查更新」可一键补全）。";
-                    }
-                    else if (cyboAvail && cybo != null)
-                    {
-                        _txtModelHint.Text = "支持 Exact 无损提帧（RX 9000 · " + cybo.TotalShaders + " 个着色器），推荐切换；勿选 Lite。";
-                    }
-                    else if (cybo != null && !cybo.Available && !cybo.AlreadyPatched)
-                    {
-                        _txtModelHint.Text = "Exact 提示：" + cybo.StatusSummary;
-                    }
-                    else
-                    {
-                        _txtModelHint.Text = "保持原生 FP8 完整模型（水印 FSR4 · 需驱动 26.10.1+）。";
-                    }
-                }
-                else if (cybo != null && !cybo.PakPresent && selectedMode != Fsr4ModelMode.Lite)
-                {
-                    _txtModelHint.Text = "缺少 cyboman_exact.pak（点顶部「检查更新」可一键补全）。";
-                }
-                else if (selectedMode == Fsr4ModelMode.CybomanExact && cybo != null)
-                {
-                    string wmTag = string.Equals(cybo.TargetArch, "rx9000", StringComparison.OrdinalIgnoreCase) ? "FS4C"
-                        : (string.Equals(cybo.TargetArch, "rx7000", StringComparison.OrdinalIgnoreCase) ? "FSR4-C8" : "FSR4-C8-2");
-                    _txtModelHint.Text = "全系无损提帧 · " + cybo.TargetArch.ToUpperInvariant() + "（水印 " + wmTag + "），首次启用建议清理着色器缓存。";
-                }
-                else if (cybo != null && !cybo.Available && !cybo.AlreadyPatched)
-                {
-                    _txtModelHint.Text = "Exact 提示：" + cybo.StatusSummary;
-                }
-                else if (selectedMode == Fsr4ModelMode.Lite)
-                {
-                    _txtModelHint.Text = "仅对 6/7000 系有效（水印 FSR4L-i8），帧率最高，首次切换建议清理着色器缓存。";
-                }
-                else
-                {
-                    _txtModelHint.Text = cybo != null && cybo.Available
-                        ? "支持 Exact 全系无损提帧（" + cybo.TargetArch.ToUpperInvariant() + " · " + cybo.TotalShaders + " 个着色器），推荐切换。"
-                        : "保持官方原版模型（需驱动 26.10.1 及以上）。";
-                }
-            }
-
-            string signerText = g.Signature != null && !string.IsNullOrEmpty(g.Signature.SignerCommonName)
-                ? g.Signature.SignerCommonName
-                : (g.Signature != null ? g.Signature.StatusText : "未知");
-
-            string modelTag = "";
-            if (isPatched && cyboActive)
-                modelTag = "  ·  模型：Cyboman Exact (" + g.Scan.CybomanExact.TargetArch.ToUpperInvariant() + ")";
-            else if (isPatched && liteActive)
-                modelTag = "  ·  模型：4.1.2 Lite (FSR4L-i8)";
-            else if (isPatchable && cyboAvail)
-                modelTag = isRx9000 ? "  ·  支持 Exact 无损提帧" : "  ·  支持 Exact / Lite";
-            else if (isPatchable && liteAvail)
-                modelTag = "  ·  支持 4.1.2 Lite";
-
-            if (isPatched && naaActive)
-                modelTag += "  ·  质量档 1.0x AA";
-
-            bool belowMinDriver = IsAdrenalinBelowMin(g.FriendlyDriverVersion);
-            _gpuMetaLine.Text = string.Format("显卡：{0}  ·  驱动 {1}{2}",
-                g.DisplayName, g.ShownDriverVersion, belowMinDriver ? "（驱动偏旧，需 26.10.1+）" : "（要求 26.10.1+）");
-            _dllMetaLine.Text = string.Format("组件：amdxcffx64.dll v{0}  ·  签名：{1} ({2}){3}",
-                g.FileVersion, sigValid ? "有效" : "暂失效", signerText, modelTag);
-
-            _bootStateCaption.Text = bootTaskArmed
-                ? "重启自愈任务：已挂载（重启自动还原）"
-                : (_chkBootSelfHeal.IsChecked == true ? "重启自愈：启用时自动挂载" : "重启自愈：已关闭");
-        }
-
-        private static bool IsAdrenalinBelowMin(string friendlyVer)
-        {
-            if (string.IsNullOrWhiteSpace(friendlyVer)) return false;
-            string[] parts = friendlyVer.Trim().Split('.');
-            if (parts.Length < 2) return false;
-            int maj, min, pat = 0;
-            if (!int.TryParse(parts[0], out maj) || !int.TryParse(parts[1], out min)) return false;
-            if (parts.Length >= 3) int.TryParse(parts[2], out pat);
-            if (maj < 20 || maj > 29) return false;
-            if (maj != 26) return maj < 26;
-            if (min != 10) return min < 10;
-            return pat < 1;
-        }
-
-        private void SetHeroStatus(string pillText, SolidColorBrush pillBg, SolidColorBrush pillFg, string headline)
-        {
-            _statusPill.Background = pillBg;
-            _statusDot.Fill = pillFg;
-            _statusPillText.Foreground = pillFg;
-            _statusPillText.Text = pillText;
-            _heroTitle.Text = headline;
-        }
-
-        private async Task ExecuteApplyAsync()
-        {
-            if (!_settings.RiskAcknowledged)
-            {
-                ShowRiskDisclaimerModal(forceChoice: false);
-                if (!_settings.RiskAcknowledged) return;
-            }
-            if (_selectedGpu == null) return;
-
-            SetBusy(true);
-            try
-            {
-                bool enableBoot = _chkBootSelfHeal.IsChecked == true;
-                bool enableCrashFix = _chkDeltaForceFix.IsChecked == true;
-                bool enableQualityNativeAa = _chkQualityNativeAa != null && _chkQualityNativeAa.IsChecked == true;
-                Fsr4ModelMode modelMode = GetSelectedModelModeFromUi();
-                var gpu = _selectedGpu;
-
-                var descParts = new List<string>();
-                if (enableCrashFix) descParts.Add("三角洲防闪退修复");
-                if (enableQualityNativeAa) descParts.Add("质量档 1.0x Native AA");
-                if (modelMode == Fsr4ModelMode.CybomanExact) descParts.Add("Cyboman Exact 加速");
-                else if (modelMode == Fsr4ModelMode.Lite) descParts.Add("FSR 4.1.2 Lite 高性能模型");
-                string descExtra = descParts.Count > 0 ? (" 与" + string.Join("、", descParts.ToArray())) : "";
-                Log("正在备份原版驱动、写入 FSR 4" + descExtra + " 并重算 PE 校验和...");
-                var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix, modelMode == Fsr4ModelMode.Lite, modelMode, enableQualityNativeAa));
-                if (!res.Success)
-                {
-                    ShowOperationError("启用失败", res);
-                }
-                else
-                {
-                    Log(res.Message);
-                    string cacheHint;
-                    if (modelMode == Fsr4ModelMode.CybomanExact)
-                        cacheHint = "\n\n提示：首次启用 Cyboman Exact 加速，强烈建议先点击「立即清理」清除一次 AMD 旧着色器缓存后再进游戏；游玩结束后记得回来点击「恢复原版驱动」。";
-                    else if (modelMode == Fsr4ModelMode.Lite)
-                        cacheHint = "\n\n提示：首次切换至 FSR 4.1.2 Lite 模型，建议先点击「立即清理」清除 AMD 旧着色器缓存后再进游戏；游玩结束后记得回来点击「恢复原版驱动」。";
-                    else
-                        cacheHint = "\n\n建议进游戏后自行重新预热一次着色器；游玩结束后记得回来点击「恢复原版驱动」。";
-                    if (enableQualityNativeAa)
-                        cacheHint += "\n\n【1.0x Native AA 提示】游戏内选择「质量优先」即按 1.00x 原生分辨率运行（等效 DLAA）；建议首次启用后在画质设置中切一次 FSR 档位（如平衡 → 质量优先），开启超分水印可确认显示 NATIVE-AA 1.00x。";
-                    MessageBox.Show(this,
-                        res.Message + cacheHint,
-                        "NovaFSR · 启用成功", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                await RefreshAllAsync();
-            }
-            finally
-            {
-                SetBusy(false);
-                UpdateHeroUi();
-            }
-        }
-
-        private async Task ExecuteRestoreAsync()
-        {
-            SetBusy(true);
-            try
-            {
-                Log("正在恢复官方原版驱动与原始系统权限...");
-                var res = await Task.Run(() => DriverEngine.RestoreOriginal(false, 3));
-                if (!res.Success)
-                {
-                    if (_selectedGpu != null && res.Message != null && res.Message.Contains("原版备份文件"))
-                    {
-                        Log("错误：" + res.Message.Replace("\n", " "));
-                        var pickAsk = MessageBox.Show(this,
-                            res.Message + "\n\n是否现在手动选择一个原版 amdxcffx64.dll（或旧版 .orig.dll 备份文件）进行恢复？",
-                            "恢复失败 · 手动选择备份", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-                        if (pickAsk == MessageBoxResult.Yes)
-                        {
-                            using (var ofd = new Forms.OpenFileDialog
-                            {
-                                Title = "选择原版 amdxcffx64.dll 或旧版备份文件",
-                                Filter = "AMD FSR 原版备份|amdxcffx64*.dll|所有 DLL 文件|*.dll"
-                            })
-                            {
-                                if (ofd.ShowDialog() == Forms.DialogResult.OK)
-                                {
-                                    var gpu = _selectedGpu;
-                                    string chosen = ofd.FileName;
-                                    var manualRes = await Task.Run(() => DriverEngine.RestoreFromManualBackupFile(gpu, chosen, 3));
-                                    if (!manualRes.Success)
-                                        ShowOperationError("手动恢复失败", manualRes);
-                                    else
-                                    {
-                                        Log(manualRes.Message);
-                                        MessageBox.Show(this, manualRes.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        ShowOperationError("恢复失败", res);
-                    }
-                }
-                else
-                {
-                    Log(res.Message);
-                    MessageBox.Show(this, res.Message, "NovaFSR · 恢复成功", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                await RefreshAllAsync();
-            }
-            finally
-            {
-                SetBusy(false);
-                UpdateHeroUi();
+                if (rb == MessageBoxResult.Yes) GpuSpoofEngine.RebootComputer();
             }
         }
 
@@ -2661,12 +2773,9 @@ namespace NovaFSR
                 Log("正在清理 AMD 旧着色器缓存...");
                 var res = await Task.Run(() => DriverEngine.ClearAmdShaderCaches());
                 Log(res.Summary);
-                MessageBox.Show(this, res.Summary + "\n\n下次进游戏时请等待着色器重新编译完成。", "着色器缓存清理", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, res.Summary + "\n\n下次进游戏时请等待着色器重新编译。", "着色器缓存清理", MessageBoxButton.OK, MessageBoxImage.Information);
             }
-            finally
-            {
-                SetBusy(false);
-            }
+            finally { SetBusy(false); }
         }
 
         private void ToggleTdrDelay()
@@ -2676,7 +2785,6 @@ namespace NovaFSR
             Log(res.Message);
             MessageBox.Show(this, res.Message, "防掉驱动超时设置", MessageBoxButton.OK,
                 res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
-
             int tdr = DriverEngine.GetTdrDelaySeconds();
             bool nowExt = tdr >= 8;
             _txtTdrStatus.Text = string.Format("驱动超时：{0}s", tdr);
@@ -2688,7 +2796,6 @@ namespace NovaFSR
         {
             if (_txtWatermarkStatus == null || _btnToggleWatermark == null) return;
             _txtWatermarkStatus.Text = enabled ? "超分模型水印：已开启" : "超分模型水印：已关闭";
-            _txtWatermarkStatus.Foreground = enabled ? _greenFg : _textPrimary;
             _btnToggleWatermark.Content = enabled ? "关闭水印" : "开启水印";
             _btnToggleWatermark.Tag = enabled;
         }
@@ -2696,21 +2803,17 @@ namespace NovaFSR
         private async Task ToggleWatermarkAsync()
         {
             bool currentlyEnabled = _btnToggleWatermark.Tag is bool && (bool)_btnToggleWatermark.Tag;
-            bool target = !currentlyEnabled;
             SetBusy(true);
             try
             {
-                var res = await Task.Run(() => DriverEngine.SetFsr4WatermarkEnabled(target));
+                var res = await Task.Run(() => DriverEngine.SetFsr4WatermarkEnabled(!currentlyEnabled));
                 Log(res.Message);
                 bool actual = await Task.Run(() => DriverEngine.IsFsr4WatermarkEnabled());
                 UpdateWatermarkUi(actual);
                 MessageBox.Show(this, res.Message, "FSR 4 超分模型水印", MessageBoxButton.OK,
                     res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
             }
-            finally
-            {
-                SetBusy(false);
-            }
+            finally { SetBusy(false); }
         }
 
         private void ToggleWuDriverUpdate()
@@ -2720,14 +2823,356 @@ namespace NovaFSR
             Log(res.Message);
             MessageBox.Show(this, res.Message, "驱动更新防护", MessageBoxButton.OK,
                 res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
-
             var wu = DriverEngine.CheckDriverAutoUpdateStatus();
-            _txtWuStatus.Text = wu.WuDriverUpdatesBlocked
-                ? "Win 自动更新驱动：已拦截"
-                : "Win 自动更新驱动：未拦截（建议禁止）";
-            _txtWuStatus.Foreground = wu.WuDriverUpdatesBlocked ? _greenFg : _amberFg;
+            _txtWuStatus.Text = wu.WuDriverUpdatesBlocked ? "Win 驱动自动更新：已拦截" : "Win 驱动自动更新：未拦截";
             _btnToggleWu.Content = wu.WuDriverUpdatesBlocked ? "恢复默认" : "禁止更新";
             _btnToggleWu.Tag = wu.WuDriverUpdatesBlocked;
+        }
+
+        // ==================== Secondary Titanium Styled Dialogs ====================
+        private Window CreateTitaniumModalWindow(string title, double width)
+        {
+            var dlg = new Window
+            {
+                Title = title,
+                Owner = this,
+                Width = width + 40,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                Foreground = TitaniumPalette.Ink,
+                FontFamily = FontFamily
+            };
+            dlg.KeyDown += (s, e) => { if (e.Key == Key.Escape) dlg.Close(); };
+            dlg.MouseLeftButtonDown += (s, e) =>
+            {
+                if (e.ButtonState == MouseButtonState.Pressed && !IsInteractiveHeaderControl(e.OriginalSource as DependencyObject))
+                {
+                    try { dlg.DragMove(); } catch { }
+                }
+            };
+            return dlg;
+        }
+
+        private static Border WrapTitaniumModalChrome(UIElement inner)
+        {
+            return new Border
+            {
+                Margin = new Thickness(20, 14, 20, 26),
+                CornerRadius = new CornerRadius(16),
+                BorderBrush = TitaniumPalette.Hex("#9A9C98"),
+                BorderThickness = new Thickness(1),
+                Background = TitaniumPalette.Grad("#F0F0EC", "#D6D7D3", 0, 0, 0.7, 1),
+                Padding = new Thickness(24, 20, 24, 22),
+                Effect = new DropShadowEffect { Color = Colors.Black, Opacity = 0.25, BlurRadius = 22, ShadowDepth = 8, Direction = 270 },
+                Child = inner
+            };
+        }
+
+        private string ShowGpuSpoofEffectModal(string title, string resultMessage, List<string> heavyProcs)
+        {
+            string chosen = "later";
+            var dlg = CreateTitaniumModalWindow(title, 500);
+            var root = new StackPanel();
+            root.Children.Add(new TextBlock { Text = resultMessage, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = TitaniumPalette.Ink, TextWrapping = TextWrapping.Wrap });
+            root.Children.Add(new TextBlock
+            {
+                Text = "推荐重启电脑生效（最稳定）。热重载可能黑屏 10~30 秒，如无反应可按 Win+Ctrl+Shift+B 唤醒。",
+                FontSize = 12.5,
+                LineHeight = 19,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 10, 0, 0)
+            });
+
+            if (heavyProcs != null && heavyProcs.Count > 0)
+            {
+                root.Children.Add(new Border
+                {
+                    Background = TitaniumPalette.Freeze(Color.FromArgb(0x28, 0xF5, 0x5B, 0x19)),
+                    BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x66, 0xF5, 0x5B, 0x19)),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(10, 8, 10, 8),
+                    Margin = new Thickness(0, 10, 0, 0),
+                    Child = new TextBlock
+                    {
+                        Text = "高占用 GPU 程序：" + string.Join("、", heavyProcs.ToArray()),
+                        FontSize = 12,
+                        Foreground = TitaniumPalette.PopOrangeDark,
+                        TextWrapping = TextWrapping.Wrap
+                    }
+                });
+            }
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var btnHot = TitaniumUiFactory.CreateMechanicalSilverButton("热重载驱动", 104, 34, 7, 12.5);
+            btnHot.Margin = new Thickness(0, 0, 8, 0);
+            btnHot.Click += (s, e) => { chosen = "hotreload"; dlg.Close(); };
+
+            var btnReboot = TitaniumUiFactory.CreateMechanicalSilverButton("立即重启", 88, 34, 7, 12.5);
+            btnReboot.Margin = new Thickness(0, 0, 8, 0);
+            btnReboot.Click += (s, e) => { chosen = "reboot"; dlg.Close(); };
+
+            TextBlock lblLater;
+            var btnLater = CreateSheetPrimaryOrangeButton("稍后手动重启（推荐）", 34, out lblLater);
+            btnLater.Width = 154;
+            btnLater.Click += (s, e) => { chosen = "later"; dlg.Close(); };
+
+            btnRow.Children.Add(btnHot);
+            btnRow.Children.Add(btnReboot);
+            btnRow.Children.Add(btnLater);
+            root.Children.Add(btnRow);
+
+            dlg.Content = WrapTitaniumModalChrome(root);
+            dlg.ShowDialog();
+            return chosen;
+        }
+
+        private bool ShowMigrateOldVersionModal(ExistingInstallInfo olderInstall)
+        {
+            bool startedMigration = false;
+            var dlg = CreateTitaniumModalWindow("检测到旧版本 · NovaFSR", 500);
+            var root = new StackPanel();
+            root.Children.Add(new TextBlock
+            {
+                Text = string.Format("检测到旧版本：v{0} → v{1}", olderInstall.Version, DriverEngine.AppVersion),
+                FontSize = 16.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink
+            });
+            root.Children.Add(new TextBlock
+            {
+                Text = string.Format("位置：{0}\n是否用当前新版覆盖旧目录（保留备份并同步 cyboman_exact.pak）并重启？", olderInstall.ExePath),
+                FontSize = 12.5,
+                LineHeight = 19,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 12)
+            });
+
+            var scRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 16) };
+            var chkShortcut = TitaniumUiFactory.CreateOrangeCheckBox(true);
+            chkShortcut.Margin = new Thickness(0, 0, 8, 0);
+            scRow.Children.Add(chkShortcut);
+            scRow.Children.Add(new TextBlock { Text = "覆盖后创建/更新桌面快捷方式", FontSize = 12.5, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center });
+            root.Children.Add(scRow);
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var btnKeep = TitaniumUiFactory.CreateMechanicalSilverButton("仅在当前目录运行", 128, 34, 7, 12.5);
+            btnKeep.Margin = new Thickness(0, 0, 8, 0);
+            btnKeep.Click += (s, e) => dlg.Close();
+
+            TextBlock lblOw;
+            var btnOverwrite = CreateSheetPrimaryOrangeButton("覆盖旧版并重启（推荐）", 34, out lblOw);
+            btnOverwrite.Width = 176;
+            btnOverwrite.Click += (s, e) =>
+            {
+                var res = SelfUpdater.LaunchOverwriteExistingInstall(olderInstall.ExePath, chkShortcut.IsChecked == true);
+                if (!res.Success)
+                {
+                    MessageBox.Show(dlg, res.Message, "覆盖升级失败 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                Log(res.Message);
+                startedMigration = true;
+                dlg.Close();
+                Application.Current.Shutdown();
+            };
+
+            btnRow.Children.Add(btnKeep);
+            btnRow.Children.Add(btnOverwrite);
+            root.Children.Add(btnRow);
+
+            dlg.Content = WrapTitaniumModalChrome(root);
+            dlg.ShowDialog();
+            return startedMigration;
+        }
+
+        private async Task CheckAndShowUpdateAsync(bool silent)
+        {
+            if (!silent && _btnVersionChip != null)
+            {
+                _btnVersionChip.IsEnabled = false;
+                _btnVersionChip.Content = "检查中...";
+            }
+
+            try
+            {
+                var info = await Task.Run(() => SelfUpdater.CheckForUpdates());
+                if (info.Success)
+                {
+                    _cachedUpdate = info;
+                    if (info.HasUpdate)
+                    {
+                        _btnVersionChip.Content = "v" + info.LatestVersion + " ↑";
+                        _btnVersionChip.Foreground = TitaniumPalette.PopOrangeDark;
+                        Log("发现新版本：NovaFSR v" + info.LatestVersion + "（点击顶部版本牌可一键升级）。");
+                    }
+                    else
+                    {
+                        _btnVersionChip.Content = "v" + DriverEngine.AppVersion;
+                        _btnVersionChip.Foreground = TitaniumPalette.Hex("#555653");
+                    }
+                }
+
+                if (silent) return;
+
+                if (!info.Success)
+                {
+                    var open = MessageBox.Show(this, info.ErrorMessage + "\n\n是否打开 GitHub Releases 页面？",
+                        "检查更新失败 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    if (open == MessageBoxResult.Yes) { try { Process.Start(info.ReleasePageUrl); } catch { } }
+                    return;
+                }
+
+                if (!info.HasUpdate)
+                {
+                    if (!DriverEngine.IsValidCybomanPakFile(DriverEngine.CybomanExactPakPath))
+                    {
+                        var dl = MessageBox.Show(this,
+                            "当前已是最新版本（v" + DriverEngine.AppVersion + "），但缺少 cyboman_exact.pak 差量包，是否立即自动下载补全？",
+                            "补全加速差量包 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                        if (dl == MessageBoxResult.Yes)
+                        {
+                            _btnVersionChip.Content = "补全中...";
+                            var pakRes = await Task.Run(() => SelfUpdater.DownloadMissingPak(info, pct =>
+                                Dispatcher.BeginInvoke(new Action(() => _btnVersionChip.Content = "补全 " + pct + "%"))));
+                            if (pakRes.Success)
+                            {
+                                Log(pakRes.Message);
+                                await RefreshAllAsync();
+                                MessageBox.Show(this, pakRes.Message, "补全成功 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
+                            }
+                            else
+                            {
+                                Log("补全失败：" + pakRes.Message);
+                                MessageBox.Show(this, pakRes.Message, "补全失败 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
+                            }
+                        }
+                        return;
+                    }
+                    MessageBox.Show(this, "当前已是最新版本（v" + DriverEngine.AppVersion + "）。", "检查更新 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+
+                ShowUpdateModal(info);
+            }
+            finally
+            {
+                if (!silent && _btnVersionChip != null)
+                {
+                    _btnVersionChip.IsEnabled = true;
+                    if (_cachedUpdate == null || !_cachedUpdate.HasUpdate)
+                        _btnVersionChip.Content = "v" + DriverEngine.AppVersion;
+                }
+            }
+        }
+
+        private void ShowUpdateModal(UpdateCheckResult info)
+        {
+            var dlg = CreateTitaniumModalWindow("发现新版本 · NovaFSR", 480);
+            var root = new StackPanel();
+            root.Children.Add(new TextBlock
+            {
+                Text = string.Format("NovaFSR v{0} → v{1}", DriverEngine.AppVersion, info.LatestVersion),
+                FontSize = 17,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink
+            });
+            root.Children.Add(new TextBlock
+            {
+                Text = "原地一键升级，原版驱动备份与配置完整保留。",
+                FontSize = 12.5,
+                Foreground = TitaniumPalette.Muted,
+                Margin = new Thickness(0, 4, 0, 12)
+            });
+
+            string notes = info.ReleaseNotes ?? "";
+            if (notes.Length > 900) notes = notes.Substring(0, 900) + "...";
+            root.Children.Add(new TextBox
+            {
+                Text = notes,
+                IsReadOnly = true,
+                Height = 140,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Background = TitaniumPalette.Hex("#F8F8F5"),
+                Foreground = TitaniumPalette.Ink,
+                BorderBrush = TitaniumPalette.Hex("#A5A7A2"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8),
+                FontSize = 12
+            });
+
+            var scRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+            var chkShortcut = TitaniumUiFactory.CreateOrangeCheckBox(true);
+            chkShortcut.Margin = new Thickness(0, 0, 8, 0);
+            scRow.Children.Add(chkShortcut);
+            scRow.Children.Add(new TextBlock { Text = "升级后创建/更新桌面快捷方式", FontSize = 12.5, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center });
+            root.Children.Add(scRow);
+
+            var txtProg = new TextBlock { Text = "", FontSize = 12, Foreground = TitaniumPalette.PopOrangeDark, Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed };
+            root.Children.Add(txtProg);
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
+            var btnWeb = TitaniumUiFactory.CreateMechanicalSilverButton("发布页", 80, 34, 7, 12.5);
+            btnWeb.Margin = new Thickness(0, 0, 8, 0);
+            btnWeb.Click += (s, e) => { try { Process.Start(info.ReleasePageUrl); } catch { } };
+
+            var btnCancel = TitaniumUiFactory.CreateMechanicalSilverButton("稍后", 70, 34, 7, 12.5);
+            btnCancel.Margin = new Thickness(0, 0, 8, 0);
+            btnCancel.Click += (s, e) => dlg.Close();
+
+            TextBlock lblUp;
+            var btnUpgrade = CreateSheetPrimaryOrangeButton("立即一键升级", 34, out lblUp);
+            btnUpgrade.Width = 126;
+            btnUpgrade.Click += async (s, e) =>
+            {
+                bool ensureSc = chkShortcut.IsChecked == true;
+                chkShortcut.IsEnabled = false;
+                btnUpgrade.IsEnabled = false;
+                btnCancel.IsEnabled = false;
+                btnWeb.IsEnabled = false;
+                txtProg.Visibility = Visibility.Visible;
+                txtProg.Text = "正在下载安装包 (0%)...";
+
+                var res = await Task.Run(() => SelfUpdater.DownloadAndLaunchUpgrade(info, pct =>
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        txtProg.Text = pct < 100
+                            ? string.Format("正在下载安装包 ({0}%)...", pct)
+                            : "下载完成，正在启动原地替换...";
+                    }));
+                }, ensureSc));
+
+                if (!res.Success)
+                {
+                    txtProg.Text = res.Message;
+                    chkShortcut.IsEnabled = true;
+                    btnUpgrade.IsEnabled = true;
+                    btnCancel.IsEnabled = true;
+                    btnWeb.IsEnabled = true;
+                }
+                else
+                {
+                    Log(res.Message);
+                    dlg.Close();
+                    Application.Current.Shutdown();
+                }
+            };
+
+            btnRow.Children.Add(btnWeb);
+            btnRow.Children.Add(btnCancel);
+            btnRow.Children.Add(btnUpgrade);
+            root.Children.Add(btnRow);
+
+            dlg.Content = WrapTitaniumModalChrome(root);
+            dlg.ShowDialog();
         }
 
         // ==================== Drag-and-Drop Game FSR Scanner ====================
@@ -2739,14 +3184,17 @@ namespace NovaFSR
 
         private async void OnWindowDrop(object sender, DragEventArgs e)
         {
-            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            if (_isPreviewSnapshotMode || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
             var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (paths == null || paths.Length == 0) return;
 
             string p = paths[0];
             string dir = Directory.Exists(p) ? p : System.IO.Path.GetDirectoryName(p);
             if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                OpenToolsSheet();
                 await RunGameScanAsync(dir);
+            }
         }
 
         private async Task RunGameScanAsync(string dir)
@@ -2768,11 +3216,13 @@ namespace NovaFSR
             {
                 var b = new Border
                 {
-                    Background = r.IsVendorSignedCandidate ? _amberBg : _bgCard,
-                    BorderBrush = _borderHair,
+                    Background = r.IsVendorSignedCandidate
+                        ? TitaniumPalette.Freeze(Color.FromArgb(0x28, 0xF5, 0x5B, 0x19))
+                        : TitaniumPalette.Hex("#F6F6F2"),
+                    BorderBrush = TitaniumPalette.Hex("#B6B8B2"),
                     BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(4),
-                    Padding = new Thickness(8, 5, 8, 5),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(9, 6, 9, 6),
                     Margin = new Thickness(0, 4, 0, 0)
                 };
                 var sp = new StackPanel();
@@ -2781,15 +3231,10 @@ namespace NovaFSR
                     Text = string.Format("{0} (v{1}) · {2}", r.FileName, r.FileVersion, r.Verdict),
                     FontSize = 11.5,
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = r.IsVendorSignedCandidate ? _amberFg : _textPrimary,
+                    Foreground = r.IsVendorSignedCandidate ? TitaniumPalette.PopOrangeDark : TitaniumPalette.Ink,
                     TextWrapping = TextWrapping.Wrap
                 });
-                sp.Children.Add(new TextBlock
-                {
-                    Text = "签发者：" + r.SignerName,
-                    FontSize = 11,
-                    Foreground = _textSecondary
-                });
+                sp.Children.Add(new TextBlock { Text = "签发者：" + r.SignerName, FontSize = 11, Foreground = TitaniumPalette.Muted });
                 b.Child = sp;
                 _diagResultPanel.Children.Add(b);
             }
@@ -2799,7 +3244,7 @@ namespace NovaFSR
 
         private void ShowOperationError(string title, OperationResult res)
         {
-            var sb = new System.Text.StringBuilder(res.Message);
+            var sb = new StringBuilder(res.Message);
             if (res.LockingProcesses != null && res.LockingProcesses.Count > 0)
             {
                 sb.AppendLine().AppendLine().AppendLine("占用进程：");
@@ -2818,8 +3263,7 @@ namespace NovaFSR
             bool active = _isBusy;
             if (active)
             {
-                if (_btnApplyPatch != null) _btnApplyPatch.IsEnabled = false;
-                if (_btnRestorePatch != null) _btnRestorePatch.IsEnabled = false;
+                if (_btnPower != null) _btnPower.IsEnabled = false;
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = false;
                 if (_btnToggleWatermark != null) _btnToggleWatermark.IsEnabled = false;
                 if (_btnSpoofApply != null) _btnSpoofApply.IsEnabled = false;
@@ -2829,8 +3273,7 @@ namespace NovaFSR
             {
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = true;
                 if (_btnToggleWatermark != null) _btnToggleWatermark.IsEnabled = true;
-                if (_selectedGpu != null || _gpus.Count == 0)
-                    UpdateHeroUi();
+                if (_selectedGpu != null || _gpus.Count == 0) UpdateDashboardUi();
                 UpdateSpoofUi();
             }
             Cursor = active ? Cursors.Wait : Cursors.Arrow;
@@ -2841,31 +3284,23 @@ namespace NovaFSR
             if (string.IsNullOrEmpty(text)) return false;
             try
             {
-                // WinForms SetDataObject has built-in retry against transient OpenClipboard locks (e.g. remote desktop / clipboard managers)
                 Forms.Clipboard.SetDataObject(text, true, 12, 40);
                 return true;
             }
             catch { }
-
             for (int i = 0; i < 6; i++)
             {
-                try
-                {
-                    Clipboard.SetDataObject(text, true);
-                    return true;
-                }
-                catch
-                {
-                    Thread.Sleep(50);
-                }
+                try { Clipboard.SetDataObject(text, true); return true; }
+                catch { Thread.Sleep(50); }
             }
             return false;
         }
 
         private void Log(string msg)
         {
-            if (_txtLog == null) return;
             string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg + Environment.NewLine;
+            _logBuffer.Append(line);
+            if (_txtLog == null) return;
             if (Dispatcher.CheckAccess())
             {
                 _txtLog.AppendText(line);

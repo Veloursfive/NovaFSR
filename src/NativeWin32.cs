@@ -51,16 +51,16 @@ namespace NovaFSR
                 int corner = DWMWCP_ROUND;
                 DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
 
-                // COLORREF is 0x00BBGGRR: #171A21 -> 0x00211A17
-                int captionColor = 0x00211A17;
+                // COLORREF is 0x00BBGGRR: #0E1013 -> 0x0013100E
+                int captionColor = 0x0013100E;
                 DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref captionColor, sizeof(int));
 
-                // Text color: #E5E9F0 -> 0x00F0E9E5
-                int textColor = 0x00F0E9E5;
+                // Text color: #E8EDF5 -> 0x00F5EDE8
+                int textColor = 0x00F5EDE8;
                 DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, ref textColor, sizeof(int));
 
-                // Subtle Steam slate border: #2A3F5A -> 0x005A3F2A
-                int borderColor = 0x005A3F2A;
+                // Subtle Obsidian Graphite border: #242A33 -> 0x00332A24
+                int borderColor = 0x00332A24;
                 DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
             }
             catch { }

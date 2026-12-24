@@ -27,8 +27,8 @@
   - 通过读取系统驱动 INF 溯源真实硬件型号，若检测到已被第三方工具修改将明确提醒先自行还原；
   - 支持一键还原原型号，默认推荐重启电脑生效（避免驱动热重载长时间黑屏），并在尝试热重载前自动检测高占用 GPU 进程与启用非阻塞超时保护；
   - 自动核验并清理失效的旧 `gpu_spoof.json` 残留记录，修复换卡 / DDU / 外部还原后 PnP 实例 ID 变化导致的状态死锁问题。
-- **质量优先强制 1.0x Native AA（P6 补丁，等效 DLAA）**：
-  - 在驱动侧动态定位 `amdxcffx64.dll` 内 `GetUpscaleRatioFromQualityMode` 函数并覆写 1 字节跳转，将 FSR「质量优先」默认 1.5x 倍率改为 1.0x 原生分辨率渲染（等效 DLAA）；
+- **质量优先 6 档自定义倍率（P6 补丁，v1.5.0 升级）**：
+  - 在驱动侧动态定位 `amdxcffx64.dll` 内 `GetUpscaleRatioFromQualityMode` 函数并改写 `QUALITY` 分支位移，支持 **`1.5x / 1.4x / 1.3x / 1.2x / 1.1x / 1.0x`** 六档驱动级自定义倍率（其中 `1.5x` 为官方默认，`1.0x` 为原生分辨率 Native AA / 等效 DLAA）；
   - 已实测支持《三角洲行动》（超分水印实时显示 `NATIVE-AA 1.00x`），完全不修改游戏文件，与 P2 / P3 / P4 / P5 全兼容且一键恢复原版零残留。
 - **三档互斥 FSR 4.1.2 模型切换（标准完整 / P5 Cyboman Exact 加速 / P4 Lite 高性能）**：
   - **Cyboman Exact（P5 补丁，推荐）**：**RX 6000 / 7000 / 9000 全系无损画质提帧**，通过离线 DXIL-IR 重写并外置轻量差量包 `cyboman_exact.pak`，保持与 AMD 官方 FSR 4.1.2 逐字节一致画质并降低升频 Pass 耗时（不支持的核显自动安全跳过）；
@@ -43,10 +43,10 @@
 - **实用稳定性工具集与客户端原地一键升级**：
   - 一键清理 AMD 着色器缓存、调整显卡超时阈值（`TdrDelay`）、拦截 Windows Update 自动推送驱动；
   - 拖放游戏目录检测 `amd_fidelityfx_*.dll` 签名，支持一键复制完整诊断信息；
-  - 补丁生效期间支持托盘守护与游戏退出提醒，防止挂机忘关；
-  - 内置 GitHub Releases 原地一键升级，并支持手动下载运行新版后自动识别并覆盖旧版本目录；顶部新增一键创建/更新桌面快捷方式（升级与覆盖迁移时默认同步更新）；
-  - `cyboman_exact.pak` 自动同步持久化缓存至 `%ProgramData%\NovaFSR\cyboman_exact.pak`（本地缺失时自动回退读取/恢复），若仍缺失可通过顶部「检查更新」一键补全。
-- **现代 Steam 暗黑客户端风格 UI**：单文件绿色免安装，内置外置规则文件 `rules.json` 便于适配后续新驱动。
+  - 支持关闭窗口直接退出（v1.5.0 起取消自动驻留系统托盘，保留单实例唤醒与开机自愈守护任务）；
+  - 内置 GitHub Releases 原地一键升级，并支持手动下载运行新版后自动识别并覆盖旧版本目录；日志页支持一键创建/更新桌面快捷方式（升级与覆盖迁移时默认同步更新）；
+  - `cyboman_exact.pak` 自动同步持久化缓存至 `%ProgramData%\NovaFSR\cyboman_exact.pak`（本地缺失时自动回退读取/恢复），若仍缺失可通过顶部版本牌「检查更新」一键补全。
+- **全新「钛银旋钮」精密仪器风格 UI（v1.5.0）**：左侧琥珀仪表屏 + 右侧滚花金属旋钮 + 橙色实体电源键；内置四标签「使用文档」弹层与完整应用内工具/日志弹层；单文件绿色免安装，内置外置规则文件 `rules.json` 便于适配后续新驱动。
 
 ---
 
@@ -54,7 +54,7 @@
 
 ### 方式一：直接下载成品（推荐）
 1. **驱动要求：AMD Adrenalin 26.10.1 及以上版本。**
-2. 前往右侧 **Releases** 下载最新压缩包 `NovaFSR_v1.4.3.zip`（含 `NovaFSR.exe`、`rules.json` 与 `cyboman_exact.pak`；已安装 v1.3.0+ 的用户可直接在软件顶部点击「检查更新」原地一键升级，或直接解压运行新版自动覆盖旧版本目录）。
+2. 前往右侧 **Releases** 下载最新压缩包 `NovaFSR_v1.5.0.zip`（含 `NovaFSR.exe`、`rules.json`、`cyboman_exact.pak`、`LICENSE` 与 `使用说明.txt`；已安装 v1.3.0+ 的用户可直接在软件顶部点击版本牌检查更新原地一键升级，或直接解压运行新版自动覆盖旧版本目录）。
 3. **务必先完整解压到固定文件夹**（如桌面或 D 盘），切勿在压缩包预览窗口内直接运行。
 4. 右键或直接双击运行 `NovaFSR.exe`（需要管理员权限以读写 `DriverStore`）。
 5. 使用前请关闭 AMD Adrenalin 自动更新，并在软件内点击「禁止更新」拦截 Windows 自动推送驱动。
@@ -82,7 +82,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 │   ├── GpuSpoofEngine.cs # AMD 独显型号修改（RX 560）、INF 真实型号检测、还原与驱动重载
 │   ├── SelfUpdater.cs    # GitHub Releases 增量检查与客户端原地一键无缝升级
 │   ├── NativeWin32.cs    # Win11 DWM 深色标题栏、WinVerifyTrust 签名核验、SetupAPI 与 SDDL
-│   └── MainWindow.cs     # Steam 暗黑风格 WPF 原生界面与托盘防忘关守护
+│   ├── TitaniumControls.cs # 钛银拉丝纹理、滚花金属旋钮、矢量图标与实体键帽控件
+│   └── MainWindow.cs       # 钛银旋钮主面板、应用内弹层、内置使用文档与业务交互
 ├── tools/                # 离线 DXIL 重写、cyboman_exact.pak 生成与回归验证脚本
 ├── cyboman_exact.pak     # P5 Cyboman Exact 轻量外置差量补丁包（Deflate ZIP）
 ├── app.manifest          # UAC 管理员提权与 PerMonitorV2 高分屏清单

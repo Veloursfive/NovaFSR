@@ -15,7 +15,7 @@ if (-not (Test-Path $Csc)) {
     throw "未找到 Windows 内置 C# 编译器: $Csc"
 }
 
-# Generate crisp modern minimalist 256x256 vector icon (Steam dark slate squircle + luminous geometric prism)
+# Generate crisp minimalist 256x256 vector icon (Titanium silver squircle + charcoal chevron + industrial orange diamond core)
 Add-Type -AssemblyName System.Drawing
 $sz = 256
 $bmp = New-Object System.Drawing.Bitmap($sz, $sz)
@@ -24,38 +24,48 @@ $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
 $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
 $g.Clear([System.Drawing.Color]::Transparent)
 
-# Squircle backdrop path
+# Helper: build rounded-rect squircle path
+function New-RoundedRectPath([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
+    $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $p.AddArc($x, $y, $r, $r, 180, 90)
+    $p.AddArc($x + $w - $r, $y, $r, $r, 270, 90)
+    $p.AddArc($x + $w - $r, $y + $h - $r, $r, $r, 0, 90)
+    $p.AddArc($x, $y + $h - $r, $r, $r, 90, 90)
+    $p.CloseFigure()
+    return $p
+}
+
+# Warm titanium silver squircle backdrop (#F2F2EE -> #C4C5C0)
 $pad = 16
 $w = $sz - $pad * 2
 $rad = 56
-$bgPath = New-Object System.Drawing.Drawing2D.GraphicsPath
-$bgPath.AddArc($pad, $pad, $rad, $rad, 180, 90)
-$bgPath.AddArc($pad + $w - $rad, $pad, $rad, $rad, 270, 90)
-$bgPath.AddArc($pad + $w - $rad, $pad + $w - $rad, $rad, $rad, 0, 90)
-$bgPath.AddArc($pad, $pad + $w - $rad, $rad, $rad, 90, 90)
-$bgPath.CloseFigure()
-
+$bgPath = New-RoundedRectPath $pad $pad $w $w $rad
 $bgGrad = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
     (New-Object System.Drawing.Point(0, 0)),
     (New-Object System.Drawing.Point($sz, $sz)),
-    [System.Drawing.Color]::FromArgb(255, 29, 49, 71),
-    [System.Drawing.Color]::FromArgb(255, 17, 22, 30)
+    [System.Drawing.Color]::FromArgb(255, 0xF2, 0xF2, 0xEE),
+    [System.Drawing.Color]::FromArgb(255, 0xC4, 0xC5, 0xC0)
 )
 $g.FillPath($bgGrad, $bgPath)
 
-# Subtle crisp top-left inner rim glow
-$rimPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(110, 102, 192, 244), 3.0)
+# Subtle inner metallic bevel highlight along top/inner edge
+$innerPath = New-RoundedRectPath ($pad + 3) ($pad + 3) ($w - 6) ($w - 6) ($rad - 4)
+$innerHiPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(208, 255, 255, 255), 3.0)
+$g.DrawPath($innerHiPen, $innerPath)
+
+# Crisp outer metallic border (#868884)
+$rimPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 0x86, 0x88, 0x84), 3.0)
 $g.DrawPath($rimPen, $bgPath)
 
-# Soft radial ambient glow behind prism
+# Restrained warm orange ambient glow behind the diamond core
 $glowPath = New-Object System.Drawing.Drawing2D.GraphicsPath
-$glowPath.AddEllipse(44, 44, 168, 168)
+$glowPath.AddEllipse(52, 86, 152, 152)
 $glowBrush = New-Object System.Drawing.Drawing2D.PathGradientBrush($glowPath)
-$glowBrush.CenterColor = [System.Drawing.Color]::FromArgb(65, 26, 159, 255)
-$glowBrush.SurroundColors = @([System.Drawing.Color]::FromArgb(0, 26, 159, 255))
+$glowBrush.CenterColor = [System.Drawing.Color]::FromArgb(48, 0xF5, 0x5B, 0x19)
+$glowBrush.SurroundColors = @([System.Drawing.Color]::FromArgb(0, 0xF5, 0x5B, 0x19))
 $g.FillPath($glowBrush, $glowPath)
 
-# Minimalist upward speed prism chevron (Steam electric blue gradient)
+# Classic upward chevron prism (original coordinates preserved)
 $chevPts = @(
     (New-Object System.Drawing.PointF(128, 52)),
     (New-Object System.Drawing.PointF(198, 134)),
@@ -64,26 +74,46 @@ $chevPts = @(
     (New-Object System.Drawing.PointF(90, 134)),
     (New-Object System.Drawing.PointF(58, 134))
 )
+$chevShadowPts = @(
+    (New-Object System.Drawing.PointF(128, 54)),
+    (New-Object System.Drawing.PointF(198, 136)),
+    (New-Object System.Drawing.PointF(166, 136)),
+    (New-Object System.Drawing.PointF(128, 92)),
+    (New-Object System.Drawing.PointF(90, 136)),
+    (New-Object System.Drawing.PointF(58, 136))
+)
+$chevShadowBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(168, 255, 255, 255))
+$g.FillPolygon($chevShadowBrush, $chevShadowPts)
+
 $chevGrad = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
     (New-Object System.Drawing.Point(60, 50)),
     (New-Object System.Drawing.Point(198, 140)),
-    [System.Drawing.Color]::FromArgb(255, 102, 192, 244),
-    [System.Drawing.Color]::FromArgb(255, 26, 159, 255)
+    [System.Drawing.Color]::FromArgb(255, 0x34, 0x36, 0x33),
+    [System.Drawing.Color]::FromArgb(255, 0x1A, 0x1B, 0x19)
 )
 $g.FillPolygon($chevGrad, $chevPts)
 
-# Crisp geometric diamond core spark (Steam emerald accent)
+# Classic geometric diamond core spark (original coordinates preserved, industrial orange)
 $sparkPts = @(
     (New-Object System.Drawing.PointF(128, 122)),
     (New-Object System.Drawing.PointF(160, 160)),
     (New-Object System.Drawing.PointF(128, 198)),
     (New-Object System.Drawing.PointF(96, 160))
 )
+$sparkShadowPts = @(
+    (New-Object System.Drawing.PointF(128, 124)),
+    (New-Object System.Drawing.PointF(160, 162)),
+    (New-Object System.Drawing.PointF(128, 200)),
+    (New-Object System.Drawing.PointF(96, 162))
+)
+$sparkShadowBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(152, 255, 255, 255))
+$g.FillPolygon($sparkShadowBrush, $sparkShadowPts)
+
 $sparkGrad = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
     (New-Object System.Drawing.Point(96, 122)),
     (New-Object System.Drawing.Point(160, 198)),
-    [System.Drawing.Color]::FromArgb(255, 162, 224, 58),
-    [System.Drawing.Color]::FromArgb(255, 117, 176, 34)
+    [System.Drawing.Color]::FromArgb(255, 0xFF, 0x85, 0x44),
+    [System.Drawing.Color]::FromArgb(255, 0xEE, 0x4F, 0x10)
 )
 $g.FillPolygon($sparkGrad, $sparkPts)
 
@@ -118,6 +148,7 @@ $sources = @(
     (Join-Path $SrcDir "DriverEngine.cs"),
     (Join-Path $SrcDir "GpuSpoofEngine.cs"),
     (Join-Path $SrcDir "SelfUpdater.cs"),
+    (Join-Path $SrcDir "TitaniumControls.cs"),
     (Join-Path $SrcDir "MainWindow.cs"),
     (Join-Path $SrcDir "Program.cs")
 )
@@ -148,7 +179,7 @@ $cscArgs = @(
 foreach ($r in $refs) { $cscArgs += "/reference:$r" }
 $cscArgs += $sources
 
-Write-Host "[1/2] Compiling NovaFSR.exe (Steam Dark UI + Anti-Crash Engine)..." -ForegroundColor Cyan
+Write-Host "[1/2] Compiling NovaFSR.exe (Titanium Knob UI + Anti-Crash Engine)..." -ForegroundColor Cyan
 & $Csc @cscArgs
 if ($LASTEXITCODE -ne 0) {
     throw "编译失败，退出码: $LASTEXITCODE"

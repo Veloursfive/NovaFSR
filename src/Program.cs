@@ -9,8 +9,8 @@ using System.Windows;
 [assembly: AssemblyCompany("时一Five")]
 [assembly: AssemblyProduct("NovaFSR")]
 [assembly: AssemblyCopyright("Copyright © 2026 时一Five")]
-[assembly: AssemblyVersion("1.4.3.0")]
-[assembly: AssemblyFileVersion("1.4.3.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace NovaFSR
 {
@@ -114,8 +114,12 @@ namespace NovaFSR
                         " | Avail=" + g.Scan.CybomanExact.Available +
                         " | Patched=" + g.Scan.CybomanExact.AlreadyPatched + " | " + g.Scan.CybomanExact.StatusSummary);
                 if (g.Scan != null && g.Scan.QualityNativeAa != null)
-                    Console.WriteLine("    QualityNativeAa: Avail=" + g.Scan.QualityNativeAa.Available +
-                        " | Patched=" + g.Scan.QualityNativeAa.AlreadyPatched + " | " + g.Scan.QualityNativeAa.StatusSummary);
+                    Console.WriteLine(string.Format("    QualityNativeAa: Avail={0} | Patched={1} | Custom={2} | Ratio={3:0.0}x | {4}",
+                        g.Scan.QualityNativeAa.Available,
+                        g.Scan.QualityNativeAa.AlreadyPatched,
+                        g.Scan.QualityNativeAa.SupportsCustomRatios,
+                        g.Scan.QualityNativeAa.ActiveRatio > 0f ? g.Scan.QualityNativeAa.ActiveRatio : 1.5f,
+                        g.Scan.QualityNativeAa.StatusSummary));
                 var sp = GpuSpoofEngine.InspectGpu(g);
                 Console.WriteLine("    GpuSpoof: State=" + sp.State + " | Orig=" + sp.OriginalHardwareName + " | " + sp.Summary);
             }

@@ -18,12 +18,16 @@
 - **独家《三角洲行动》防闪退内核修复（P3 补丁）**：
   - 根因：`amdxcffx64.dll` 返回给游戏的上下文外层封装体仅 24 字节，而《三角洲行动》私有魔改的 `PPTZeroCopy` 代码会硬编码访问偏移 `+0x6B1F4` 与 `+0x40`，在进图、改分辨率、全屏↔无边框切换时触发越界读或 DEP 崩溃。
   - 修复：在不触碰 FSR 4.1.2 内部数据结构的前提下，将外层封装体安全扩展至 `0x6B200`，并通过 23 字节 `.text` 洁净跳板置位双重安全保护（`[ctx+0x6B1F4]=1` 且 `[ctx+0x40]=0`），同时覆盖 **RX 6000 / RX 7000 / RX 9000** 系列显卡。
-- **零残留、双地防丢与黑屏重启必恢复（v1.5.1 安全写入加固）**：
+- **零残留、双地防丢与黑屏重启必恢复（v1.5.1 / v1.5.2 安全写入与双卡恢复加固）**：
   - 补丁写入、原版恢复与备份创建全部采用「同目录临时文件写入 → `Flush` → PE 完整性与 SHA256 校验 → 安全替换」，避免中途异常留下截断/残缺 `amdxcffx64.dll`；
   - 扫描新增全节区、导出/资源/重定位与签名表完整性硬校验，阻止残缺/无版本文件污染备份，并支持通过 PE 头指纹自动找回历史 WHQL 签名原版备份弹窗一键修复；
+  - v1.5.2 默认自动屏蔽 AMD CPU/APU 核显（消除 Ryzen 7000/9000 亮机核显与独显双 `DriverStore` 引发的误切与状态错位，恢复时自动兼容清理旧版核显残留补丁），并在全恢复分支同步核验补丁残留、SHA256 与 `WinVerifyTrust` 官方签名，杜绝假恢复死循环；
   - 备份与状态文件持久化于系统目录 `%ProgramData%\NovaFSR\`（同步镜像至程序目录），移动 exe、升级新版或清理下载文件夹不再丢失原版备份；支持无状态文件时自动扫描匹配官方签名备份兜底恢复；
-  - 可选挂载一次性 `SYSTEM` 开机自愈任务：异常掉驱动重启后自动还原官方原版驱动；
+  - 可选挂载一次性 `SYSTEM` 开机自愈任务（v1.5.2 改用 `Schedule.Service` COM 优先、`schtasks.exe` 兜底，被杀软拦截时支持一键跳过继续启用）：异常掉驱动重启后自动还原官方原版驱动；
   - 恢复后自动核验 SHA256 与 Windows `WinVerifyTrust` 官方数字签名，并支持驱动更新防护。
+- **最小化/仅驱动安装适配与 Win11 智能应用控制检测（v1.5.2）**：
+  - 新增 `UMD\FsrOverride` 状态检测、工具栏一键切换及启用前自动同步勾选，解决 AMD 最小化安装或仅驱动安装下默认未开启驱动级 FSR 4 开关的问题；
+  - 新增 Windows 11「智能应用控制（Smart App Control）」只读检测与诊断输出，启用前若处于开启强制拦截状态将醒目提示并提供一键跳转 Windows 安全中心按钮。
 - **AMD 独显型号修改（RX 560 伪装）与外部修改检测**：
   - 按 PCI 硬件 ID 与注册表驱动键精确锁定 AMD 独显，自动跳过核显与虚拟显卡；
   - 通过读取系统驱动 INF 溯源真实硬件型号，若检测到已被第三方工具修改将明确提醒先自行还原；
@@ -48,15 +52,19 @@
   - 支持关闭窗口直接退出（v1.5.0 起取消自动驻留系统托盘，保留单实例唤醒与开机自愈守护任务）；
   - 内置 GitHub Releases 原地一键升级（**需网络能连通 GitHub，否则请直接下载最新完整压缩包解压覆盖安装**），并支持手动下载运行新版后自动识别并覆盖旧版本目录；日志页支持一键创建/更新桌面快捷方式（升级与覆盖迁移时默认同步更新）；
   - `cyboman_exact.pak` 自动同步持久化缓存至 `%ProgramData%\NovaFSR\cyboman_exact.pak`（本地缺失时自动回退读取/恢复），若仍缺失可通过顶部版本牌「检查更新」一键补全。
-- **全新「钛银旋钮」精密仪器风格 UI（v1.5.0 / v1.5.1 交互优化）**：左侧琥珀仪表屏 + 右侧滚花金属旋钮 + 橙色实体电源键；不可用模型键与旋钮支持悬停/点击弹出原因说明与补全/修复入口；内置四标签「使用文档」弹层与完整应用内工具/日志弹层；单文件绿色免安装，内置外置规则文件 `rules.json` 便于适配后续新驱动。
+- **全新「钛银旋钮」精密仪器风格 UI 与 v1.5.2 交互升级**：
+  - 内嵌 **Anthropic Sans / Serif / Mono** 字体家族（免系统安装字体，中文自动优雅回退至 Noto / Microsoft YaHei UI）；
+  - 右侧滚花金属旋钮升级机械表冠刻度阻尼手感（滚花外环联动旋转、磁吸挡位阻尼、双端弹性限位与内置合成表冠滴答/咔哒音效，支持静音与试听）；
+  - 顶部日志右侧新增 **「外观」** 自定义面板：支持 **「默认 / Hermes Agent / 千禧年 Y2K / Mac 毛玻璃（Win11 原生硬件透明 DWM Acrylic）」** 四套主题、9 种常用强调色及自定义背景壁纸（含「柔雾 / 均衡 / 清晰」三档显色）；
+  - 不可用模型键与旋钮支持悬停/点击弹出原因说明与补全/修复入口；内置四标签「使用文档」弹层与完整应用内工具/日志弹层；单文件绿色免安装，内置外置规则文件 `rules.json` 便于适配后续新驱动。
 
 ---
 
 ## 快速开始
 
 ### 方式一：直接下载成品（推荐）
-1. **驱动要求：AMD Adrenalin 26.10.1 及以上版本。**
-2. 前往右侧 **Releases** 下载最新压缩包 `NovaFSR_v1.5.1.zip`（含 `NovaFSR.exe`、`rules.json`、`cyboman_exact.pak`、`LICENSE` 与 `使用说明.txt`；已安装 v1.3.0+ 的用户可直接在软件顶部点击版本牌检查更新原地一键升级，或直接解压运行新版自动覆盖旧版本目录）。
+1. **硬件与驱动要求：AMD RX 6000 / RX 7000 / RX 9000 系列独立显卡（不支持 RX 5000 / RDNA 1，软件已自动屏蔽核显），AMD Adrenalin 26.10.1 及以上版本。**（支持完整 / 最小化 / 仅驱动安装；最小化或仅驱动安装请确认已开启软件「工具」内的「驱动级 FSR 4 开关」。若 Win11 开启了「智能应用控制」，需先在 Windows 安全中心关闭后再进游戏。）
+2. 前往右侧 **Releases** 下载最新压缩包 `NovaFSR_v1.5.2.zip`（含 `NovaFSR.exe`、`rules.json`、`cyboman_exact.pak`、`LICENSE` 与 `使用说明.txt`；已安装 v1.3.0+ 的用户可直接在软件顶部点击版本牌检查更新原地一键升级，或直接解压运行新版自动覆盖旧版本目录）。
 3. **务必先完整解压到固定文件夹**（如桌面或 D 盘），切勿在压缩包预览窗口内直接运行。
 4. 右键或直接双击运行 `NovaFSR.exe`（需要管理员权限以读写 `DriverStore`）。
 5. 使用前请关闭 AMD Adrenalin 自动更新，并在软件内点击「禁止更新」拦截 Windows 自动推送驱动。
@@ -79,14 +87,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```text
 .
 ├── src/
-│   ├── Program.cs        # 程序入口、单实例互斥、--recover 开机自愈与 --status 诊断
-│   ├── DriverEngine.cs   # AMD GPU 探测、PE 可执行节扫描、P2/P3 补丁、双地备份恢复与诊断导出
-│   ├── GpuSpoofEngine.cs # AMD 独显型号修改（RX 560）、INF 真实型号检测、还原与驱动重载
-│   ├── SelfUpdater.cs    # GitHub Releases 增量检查与客户端原地一键无缝升级
-│   ├── NativeWin32.cs    # Win11 DWM 深色标题栏、WinVerifyTrust 签名核验、SetupAPI 与 SDDL
-│   ├── TitaniumControls.cs # 钛银拉丝纹理、滚花金属旋钮、矢量图标与实体键帽控件
-│   └── MainWindow.cs       # 钛银旋钮主面板、应用内弹层、内置使用文档与业务交互
-├── tools/                # 离线 DXIL 重写、cyboman_exact.pak 生成与回归验证脚本
+│   ├── Program.cs           # 程序入口、单实例互斥、--recover 开机自愈与 --status 诊断
+│   ├── DriverEngine.cs      # AMD GPU 探测、PE 可执行节扫描、P2/P3 补丁、双地备份恢复与诊断导出
+│   ├── GpuSpoofEngine.cs    # AMD 独显型号修改（RX 560）、INF 真实型号检测、还原与驱动重载
+│   ├── SelfUpdater.cs       # GitHub Releases 增量检查与客户端原地一键无缝升级
+│   ├── NativeWin32.cs       # Win11 DWM Acrylic 原生透明背景与深色标题栏、WinVerifyTrust 签名核验、SetupAPI 与 SDDL
+│   ├── KnobAcousticEngine.cs # 内置合成 PCM 机械表冠滴答与阻尼定位音效引擎
+│   ├── TitaniumControls.cs  # 钛银拉丝纹理、滚花金属旋钮、多主题调色板、矢量图标与实体键帽控件
+│   └── MainWindow.cs        # 钛银旋钮主面板、应用内弹层、内置使用文档与业务交互
+├── assets/
+│   ├── fonts/               # 内嵌 Anthropic Sans / Serif / Mono 静态 TTF 字体（无须外部安装）
+│   └── themes/              # hermes_throne.jpg（MIT 协议 Hermes Agent 主题底图）
+├── tools/                   # 离线 DXIL 重写、cyboman_exact.pak 生成与回归验证脚本
 ├── cyboman_exact.pak     # P5 Cyboman Exact 轻量外置差量补丁包（Deflate ZIP）
 ├── app.manifest          # UAC 管理员提权与 PerMonitorV2 高分屏清单
 ├── app.ico               # 应用矢量图标

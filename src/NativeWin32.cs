@@ -35,10 +35,132 @@ namespace NovaFSR
         private const int DWMWA_BORDER_COLOR = 34;
         private const int DWMWA_CAPTION_COLOR = 35;
         private const int DWMWA_TEXT_COLOR = 36;
+        private const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
         private const int DWMWCP_ROUND = 2;
+        private const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
+        private const int DWMSBT_NONE = 1;
+        private const int DWMSBT_TRANSIENTWINDOW = 3; // Acrylic
+
+        private const int WCA_ACCENT_POLICY = 19;
+        private const int ACCENT_DISABLED = 0;
+        private const int ACCENT_ENABLE_BLURBEHIND = 3;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MARGINS
+        {
+            public int cxLeftWidth;
+            public int cxRightWidth;
+            public int cyTopHeight;
+            public int cyBottomHeight;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ACCENT_POLICY
+        {
+            public int AccentState;
+            public int AccentFlags;
+            public int GradientColor;
+            public int AnimationId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWCOMPOSITIONATTRIBDATA
+        {
+            public int Attribute;
+            public IntPtr Data;
+            public int SizeOfData;
+        }
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS pMarInset);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WINDOWCOMPOSITIONATTRIBDATA data);
+
+        public static bool IsWindows11OrGreater()
+        {
+            try
+            {
+                if (Environment.OSVersion.Version.Major >= 10 && Environment.OSVersion.Version.Build >= 22000)
+                    return true;
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    if (key != null)
+                    {
+                        string buildStr = Convert.ToString(key.GetValue("CurrentBuildNumber")) ?? "";
+                        int build;
+                        if (int.TryParse(buildStr.Trim(), out build) && build >= 22000)
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool ApplyWindowBackdrop(IntPtr hwnd, bool enableAcrylic, bool darkMode)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try
+            {
+                var margins = new MARGINS
+                {
+                    cxLeftWidth = -1,
+                    cxRightWidth = -1,
+                    cyTopHeight = -1,
+                    cyBottomHeight = -1
+                };
+                DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
+                int corner = DWMWCP_ROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+
+                int borderNone = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderNone, sizeof(int));
+
+                int dark = darkMode ? 1 : 0;
+                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+
+                int backdropVal = enableAcrylic ? DWMSBT_TRANSIENTWINDOW : DWMSBT_NONE;
+                int hr = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropVal, sizeof(int));
+                if (hr != 0)
+                {
+                    // Windows 10 fallback via SetWindowCompositionAttribute
+                    var accent = new ACCENT_POLICY
+                    {
+                        AccentState = enableAcrylic ? ACCENT_ENABLE_BLURBEHIND : ACCENT_DISABLED,
+                        AccentFlags = 2,
+                        GradientColor = 0,
+                        AnimationId = 0
+                    };
+                    int accentSize = Marshal.SizeOf(accent);
+                    IntPtr ptr = Marshal.AllocHGlobal(accentSize);
+                    try
+                    {
+                        Marshal.StructureToPtr(accent, ptr, false);
+                        var data = new WINDOWCOMPOSITIONATTRIBDATA
+                        {
+                            Attribute = WCA_ACCENT_POLICY,
+                            SizeOfData = accentSize,
+                            Data = ptr
+                        };
+                        SetWindowCompositionAttribute(hwnd, ref data);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(ptr);
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         public static void ApplySteamDarkWindowStyle(IntPtr hwnd)
         {

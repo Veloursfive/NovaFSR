@@ -10,6 +10,7 @@ logs/
 *.zip
 *.7z
 *.tmp
+*.resources
 
 # OS & editor files
 .DS_Store

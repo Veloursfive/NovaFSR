@@ -13,6 +13,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using Forms = System.Windows.Forms;
 
@@ -76,9 +77,22 @@ namespace NovaFSR
         private Button _btnVersionChip;
         private Button _btnToolsChip;
         private Button _btnLogsChip;
+        private Button _btnAppearanceChip;
         private Border _winKeyWell;
         private Button _btnMinimize;
         private Button _btnClose;
+
+        // Theme & Backdrop State
+        private UiThemeKind _currentTheme = UiThemeKind.Default;
+        private string _currentAccentKey = "Auto";
+        private bool _cachedTdrExtended;
+        private int _cachedTdrSeconds = 2;
+        private bool _cachedWatermarkEnabled;
+        private bool _cachedWuBlocked;
+        private string _cachedTdrText = "驱动超时：检测中";
+        private string _cachedWatermarkText = "超分模型水印：检测中";
+        private string _cachedWuText = "Win 驱动自动更新：检测中";
+        private string _cachedDiagHint = "拖入游戏目录至主窗口，或点击选择。";
 
         // LCD Readout Controls
         private Ellipse _lcdStateDot;
@@ -136,6 +150,12 @@ namespace NovaFSR
         private Button _btnToggleTdr;
         private TextBlock _txtWatermarkStatus;
         private Button _btnToggleWatermark;
+        private TextBlock _txtFsrOverrideStatus;
+        private Button _btnToggleFsrOverride;
+        private FsrOverrideState _fsrOverrideState = FsrOverrideState.Unknown;
+        private SmartAppControlState _sacState = SmartAppControlState.NotApplicable;
+        private int _filteredIgpuCount;
+        private bool _filteredIgpuNeedsRestore;
         private TextBlock _txtWuStatus;
         private Button _btnToggleWu;
         private TextBlock _txtSpoofStatus;
@@ -158,6 +178,10 @@ namespace NovaFSR
         public MainWindow()
         {
             _settings = DriverEngine.LoadSettings();
+            _currentTheme = TitaniumPalette.ParseTheme(_settings.UiTheme);
+            _currentAccentKey = string.IsNullOrWhiteSpace(_settings.AccentColorKey) ? "Auto" : _settings.AccentColorKey;
+            TitaniumPalette.ApplyTheme(_currentTheme, _currentAccentKey);
+            KnobAcousticEngine.IsMuted = _settings.MuteKnobSound;
             DetectPrimaryOutputResolution();
 
             Title = "NovaFSR v" + DriverEngine.AppVersion;
@@ -167,18 +191,29 @@ namespace NovaFSR
             MinHeight = 520;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             WindowStyle = WindowStyle.None;
-            AllowsTransparency = true;
+            AllowsTransparency = false;
             ResizeMode = ResizeMode.CanResize;
             Background = Brushes.Transparent;
             Foreground = TitaniumPalette.Ink;
-            FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+            FontFamily = TitaniumFonts.Sans;
             AllowDrop = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
+            var chrome = new System.Windows.Shell.WindowChrome
+            {
+                CaptionHeight = 0,
+                CornerRadius = new CornerRadius(0),
+                GlassFrameThickness = new Thickness(-1),
+                ResizeBorderThickness = new Thickness(6)
+            };
+            System.Windows.Shell.WindowChrome.SetWindowChrome(this, chrome);
+
+            SourceInitialized += OnWindowSourceInitialized;
             Loaded += OnLoaded;
             Closed += OnWindowClosed;
             SizeChanged += OnWindowSizeChanged;
+            StateChanged += OnWindowStateChanged;
             DragOver += OnWindowDragOver;
             Drop += OnWindowDrop;
             PreviewKeyDown += OnWindowPreviewKeyDown;
@@ -186,6 +221,36 @@ namespace NovaFSR
             BuildUi();
             InitSingleInstanceListener();
             ApplyResponsiveLayout(Width);
+        }
+
+        private void OnWindowSourceInitialized(object sender, EventArgs e)
+        {
+            try
+            {
+                var helper = new WindowInteropHelper(this);
+                IntPtr hwnd = helper.Handle;
+                if (hwnd != IntPtr.Zero)
+                {
+                    var src = HwndSource.FromHwnd(hwnd);
+                    if (src != null && src.CompositionTarget != null)
+                    {
+                        src.CompositionTarget.BackgroundColor = Colors.Transparent;
+                    }
+                    ApplyNativeWindowBackdrop();
+                }
+            }
+            catch { }
+        }
+
+        private void ApplyNativeWindowBackdrop()
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd == IntPtr.Zero) return;
+                NativeWin32.ApplyWindowBackdrop(hwnd, _currentTheme == UiThemeKind.MacGlass, TitaniumPalette.IsDarkTheme);
+            }
+            catch { }
         }
 
         private void DetectPrimaryOutputResolution()
@@ -211,11 +276,13 @@ namespace NovaFSR
         private void BuildUi()
         {
             var outerHost = new Grid { Background = Brushes.Transparent };
+            double outerRad = NativeWin32.IsWindows11OrGreater() ? 8.0 : 0.0;
+            double innerRad = Math.Max(0.0, outerRad - 1.0);
 
-            // Outer Titanium Silver Chassis
+            // Outer Titanium / Themed Chassis
             _chassisBorder = new Border
             {
-                CornerRadius = new CornerRadius(21),
+                CornerRadius = new CornerRadius(outerRad),
                 BorderBrush = TitaniumPalette.ChassisBorder,
                 BorderThickness = new Thickness(1),
                 Background = TitaniumPalette.ChassisBrush(),
@@ -224,45 +291,45 @@ namespace NovaFSR
 
             var chassisLayers = new Grid();
 
-            // Layer 0: Subtle horizontal brushed aluminum grain
-            chassisLayers.Children.Add(new Rectangle
+            // Layer 0: Theme-specific surface backdrop (cached once as a non-text GPU surface)
+            var backdropHost = new Grid
             {
-                Fill = TitaniumTextures.GetBrushedMetalBrush(),
-                RadiusX = 20,
-                RadiusY = 20,
-                IsHitTestVisible = false
-            });
+                IsHitTestVisible = false,
+                CacheMode = new BitmapCache()
+            };
+            BuildThemeBackdropLayers(backdropHost, innerRad);
+            chassisLayers.Children.Add(backdropHost);
 
-            // Layer 1: Inner top white bevel & bottom dark chamfer
+            // Layer 1: Inner top bevel & bottom chamfer
             var bevelTop = new Border
             {
-                CornerRadius = new CornerRadius(20),
-                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0xEE, 0xFF, 0xFF, 0xFF)),
+                CornerRadius = new CornerRadius(innerRad),
+                BorderBrush = TitaniumPalette.ChassisBevelTop,
                 BorderThickness = new Thickness(1.5, 2, 0.8, 0),
                 IsHitTestVisible = false
             };
             var bevelBot = new Border
             {
-                CornerRadius = new CornerRadius(20),
-                BorderBrush = TitaniumPalette.Hex("#AAABA8"),
-                BorderThickness = new Thickness(0, 0, 1.5, 4),
+                CornerRadius = new CornerRadius(innerRad),
+                BorderBrush = TitaniumPalette.ChassisBevelBot,
+                BorderThickness = new Thickness(0, 0, 1.5, _currentTheme == UiThemeKind.MacGlass ? 1.0 : 4),
                 IsHitTestVisible = false
             };
             var bevelBotLine = new Border
             {
-                CornerRadius = new CornerRadius(19),
-                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0xD0, 0xF6, 0xF6, 0xF2)),
+                CornerRadius = new CornerRadius(Math.Max(0.0, innerRad - 1.0)),
+                BorderBrush = TitaniumPalette.ChassisBevelBotLine,
                 BorderThickness = new Thickness(0, 0, 0, 1),
-                Margin = new Thickness(0, 0, 0, 4),
+                Margin = new Thickness(0, 0, 0, _currentTheme == UiThemeKind.MacGlass ? 1.0 : 4),
                 IsHitTestVisible = false
             };
             chassisLayers.Children.Add(bevelBot);
             chassisLayers.Children.Add(bevelBotLine);
             chassisLayers.Children.Add(bevelTop);
 
-            // Layer 2: Main interactive panel (gets BlurEffect ONLY while an overlay sheet is open)
-            _overlayBlur = new BlurEffect { Radius = 0, KernelType = KernelType.Gaussian, RenderingBias = RenderingBias.Performance };
-            _mainPanelGrid = new Grid { Effect = _overlayBlur };
+            // Layer 2: Main interactive panel (attach BlurEffect ONLY while an overlay sheet is open)
+            _overlayBlur = new BlurEffect { Radius = 7, KernelType = KernelType.Gaussian, RenderingBias = RenderingBias.Performance };
+            _mainPanelGrid = new Grid();
             _mainPanelGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(88) }); // Header
             _mainPanelGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Body
             _mainPanelGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(105) }); // Footer
@@ -285,9 +352,7 @@ namespace NovaFSR
             _overlayVeil = BuildOverlayLayer();
             chassisLayers.Children.Add(_overlayVeil);
 
-            // Layer 4: Resize Grips along edges & corners
-            chassisLayers.Children.Add(BuildResizeGrips());
-
+            // Native Win32 resize borders are handled by WindowChrome.ResizeBorderThickness
             _chassisBorder.Child = chassisLayers;
             outerHost.Children.Add(_chassisBorder);
             Content = outerHost;
@@ -302,6 +367,7 @@ namespace NovaFSR
             UpdateLcdResolutionReadout(savedStep);
             UpdateModelButtonsVisual(_settings.GetEffectiveModelMode());
             UpdateGuardBadgeCount();
+            ApplyWindowStateChrome();
         }
 
         private Grid BuildHeader()
@@ -336,23 +402,24 @@ namespace NovaFSR
             var brandText = new TextBlock
             {
                 Text = "NovaFSR",
-                FontFamily = new FontFamily("Arial, Segoe UI"),
-                FontSize = 27,
-                FontWeight = FontWeights.Bold,
+                FontFamily = TitaniumFonts.Serif,
+                FontSize = 27.5,
+                FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.Ink,
                 VerticalAlignment = VerticalAlignment.Center,
                 Effect = new DropShadowEffect
                 {
-                    Color = Colors.White,
-                    Opacity = 0.9,
+                    Color = TitaniumPalette.TextEmbossedShadowColor,
+                    Opacity = TitaniumPalette.TextEmbossedShadowOpacity,
                     ShadowDepth = 1.0,
-                    BlurRadius = 0.4,
+                    BlurRadius = TitaniumPalette.IsDarkTheme ? 4.0 : 0.4,
                     Direction = 270
                 }
             };
             left.Children.Add(brandText);
 
             _btnVersionChip = TitaniumUiFactory.CreateRecessedHeaderChip("v" + DriverEngine.AppVersion, "检查更新（需网络能连通 GitHub，否则请直接下载新版覆盖安装）");
+            _btnVersionChip.FontFamily = TitaniumFonts.Mono;
             _btnVersionChip.Margin = new Thickness(14, 1, 0, 0);
             _btnVersionChip.Click += async (s, e) => await CheckAndShowUpdateAsync(silent: false);
             left.Children.Add(_btnVersionChip);
@@ -363,10 +430,15 @@ namespace NovaFSR
             _btnToolsChip.Click += (s, e) => OpenToolsSheet();
 
             _btnLogsChip = TitaniumUiFactory.CreateRecessedHeaderChip("日志", "运行日志与诊断信息");
+            _btnLogsChip.Margin = new Thickness(0, 0, 6, 0);
             _btnLogsChip.Click += (s, e) => OpenLogsSheet();
+
+            _btnAppearanceChip = TitaniumUiFactory.CreateRecessedHeaderChip("外观", "外观主题与旋钮阻尼音效设置");
+            _btnAppearanceChip.Click += (s, e) => OpenAppearanceSheet();
 
             _headerChipsPanel.Children.Add(_btnToolsChip);
             _headerChipsPanel.Children.Add(_btnLogsChip);
+            _headerChipsPanel.Children.Add(_btnAppearanceChip);
             left.Children.Add(_headerChipsPanel);
 
             Grid.SetColumn(left, 0);
@@ -391,8 +463,8 @@ namespace NovaFSR
             {
                 CornerRadius = new CornerRadius(13),
                 Padding = new Thickness(4, 4, 4, 5),
-                Background = TitaniumPalette.Grad("#8C8E89", "#ADAFAB", 0, 0, 0, 1),
-                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF)),
+                Background = TitaniumPalette.WinWellBg(),
+                BorderBrush = TitaniumPalette.WinWellBorder,
                 BorderThickness = new Thickness(0, 0, 0, 1),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -451,27 +523,28 @@ namespace NovaFSR
             var divLabel = new TextBlock
             {
                 Text = "升频模型",
-                FontSize = 13,
+                FontFamily = TitaniumFonts.Serif,
+                FontSize = 13.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.InkSoft,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 12, 0),
-                Effect = new DropShadowEffect { Color = Colors.White, Opacity = 0.85, ShadowDepth = 1, BlurRadius = 0.4, Direction = 270 }
+                Effect = new DropShadowEffect { Color = TitaniumPalette.TextEmbossedShadowColor, Opacity = TitaniumPalette.TextEmbossedShadowOpacity, ShadowDepth = 1, BlurRadius = TitaniumPalette.IsDarkTheme ? 3 : 0.4, Direction = 270 }
             };
             var divLineHost = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             divLineHost.Children.Add(new Border { Height = 1, Background = TitaniumPalette.EngravedLine });
-            divLineHost.Children.Add(new Border { Height = 1, Background = TitaniumPalette.Freeze(Color.FromArgb(0xBB, 0xFF, 0xFF, 0xFF)) });
+            divLineHost.Children.Add(new Border { Height = 1, Background = TitaniumPalette.SeamLight });
 
             _txtModelDividerVer = new TextBlock
             {
                 Text = "FSR 4.1.2",
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontFamily = TitaniumFonts.Mono,
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.LabelGray,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(12, 0, 0, 0),
-                Effect = new DropShadowEffect { Color = Colors.White, Opacity = 0.85, ShadowDepth = 1, BlurRadius = 0.4, Direction = 270 }
+                Effect = new DropShadowEffect { Color = TitaniumPalette.TextEmbossedShadowColor, Opacity = TitaniumPalette.TextEmbossedShadowOpacity, ShadowDepth = 1, BlurRadius = TitaniumPalette.IsDarkTheme ? 3 : 0.4, Direction = 270 }
             };
             Grid.SetColumn(divLineHost, 1);
             Grid.SetColumn(_txtModelDividerVer, 2);
@@ -539,15 +612,15 @@ namespace NovaFSR
             var ring = new Border
             {
                 CornerRadius = new CornerRadius(17),
-                BorderBrush = TitaniumPalette.Hex("#8D908B"),
+                BorderBrush = TitaniumPalette.LcdOuterRingBorder,
                 BorderThickness = new Thickness(1, 2, 1, 1),
-                Background = TitaniumPalette.Hex("#070806"),
+                Background = TitaniumPalette.LcdOuterRingBg,
                 Effect = new DropShadowEffect
                 {
-                    Color = Colors.White,
-                    Opacity = 0.9,
+                    Color = TitaniumPalette.LcdRingShadowColor,
+                    Opacity = TitaniumPalette.LcdRingShadowOpacity,
                     ShadowDepth = 2.0,
-                    BlurRadius = 1.0,
+                    BlurRadius = TitaniumPalette.IsDarkTheme ? 16.0 : 1.0,
                     Direction = 270
                 }
             };
@@ -555,8 +628,8 @@ namespace NovaFSR
             _lcdBezel = new Border
             {
                 CornerRadius = new CornerRadius(15),
-                BorderBrush = TitaniumPalette.Hex("#22231F"),
-                BorderThickness = new Thickness(6),
+                BorderBrush = TitaniumPalette.LcdBezelBorder,
+                BorderThickness = new Thickness(_currentTheme == UiThemeKind.MacGlass ? 2 : 6),
                 Background = TitaniumPalette.LcdBgBrush(),
                 ClipToBounds = true
             };
@@ -616,12 +689,12 @@ namespace NovaFSR
                 Fill = TitaniumPalette.LcdAmber,
                 Margin = new Thickness(0, 0, 9, 0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0xB8, 0x60), ShadowDepth = 0, BlurRadius = 7, Opacity = 0.9 }
+                Effect = new DropShadowEffect { Color = TitaniumPalette.LcdGlowColor, ShadowDepth = 0, BlurRadius = 7, Opacity = 0.9 }
             };
             _lcdStateText = new TextBlock
             {
                 Text = "正在检测驱动...",
-                FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
+                FontFamily = TitaniumFonts.Sans,
                 FontSize = 13,
                 Foreground = TitaniumPalette.LcdAmber,
                 VerticalAlignment = VerticalAlignment.Center
@@ -633,7 +706,7 @@ namespace NovaFSR
             _lcdDriverText = new TextBlock
             {
                 Text = "DRV --",
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontFamily = TitaniumFonts.Mono,
                 FontSize = 13,
                 Foreground = TitaniumPalette.LcdAmber,
                 VerticalAlignment = VerticalAlignment.Center
@@ -657,11 +730,11 @@ namespace NovaFSR
             _lcdDeviceName = new TextBlock
             {
                 Text = "AMD Radeon --",
-                FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
-                FontSize = 30.5,
+                FontFamily = TitaniumFonts.Serif,
+                FontSize = 31,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.LcdAmberStrong,
-                Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0x90, 0x1D), ShadowDepth = 0, BlurRadius = 10, Opacity = 0.34 }
+                Effect = new DropShadowEffect { Color = TitaniumPalette.LcdGlowColor, ShadowDepth = 0, BlurRadius = 10, Opacity = 0.34 }
             };
             nameVb.Child = _lcdDeviceName;
             midRow.Children.Add(nameVb);
@@ -669,7 +742,7 @@ namespace NovaFSR
             var rightBadges = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
             _lcdSpoofTag = new Border
             {
-                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x88, 0xFF, 0xB8, 0x60)),
+                BorderBrush = TitaniumPalette.LcdDashedLine,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(3),
                 Padding = new Thickness(4, 0, 4, 0),
@@ -678,21 +751,20 @@ namespace NovaFSR
                 Child = new TextBlock
                 {
                     Text = "RX560",
-                    FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                    FontFamily = TitaniumFonts.Mono,
                     FontSize = 9.5,
                     Foreground = TitaniumPalette.LcdAmberDim
                 }
             };
             _lcdGpuCycleBtn = new Button
             {
-                Content = "▾",
+                Content = TitaniumUiFactory.CreateVectorIcon("M6,9 L12,15 L18,9", 13, TitaniumPalette.LcdAmber, 2.2),
                 Width = 22,
                 Height = 22,
                 Cursor = Cursors.Hand,
                 Foreground = TitaniumPalette.LcdAmber,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                FontSize = 13,
                 ToolTip = "切换 AMD 显卡",
                 Visibility = Visibility.Collapsed
             };
@@ -708,7 +780,7 @@ namespace NovaFSR
             {
                 X1 = 0, Y1 = 0, X2 = 1, Y2 = 0,
                 Stretch = Stretch.Fill,
-                Stroke = TitaniumPalette.Freeze(Color.FromArgb(0x52, 0xFF, 0xBD, 0x5C)),
+                Stroke = TitaniumPalette.LcdDashedLine,
                 StrokeThickness = 1,
                 StrokeDashArray = new DoubleCollection(new double[] { 3, 3 }),
                 Margin = new Thickness(0, 0, 0, 15)
@@ -725,7 +797,7 @@ namespace NovaFSR
             internalSp.Children.Add(new TextBlock
             {
                 Text = "内部渲染",
-                FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
+                FontFamily = TitaniumFonts.Sans,
                 FontSize = 12,
                 Foreground = TitaniumPalette.LcdAmberDim,
                 Margin = new Thickness(0, 0, 0, 3)
@@ -739,10 +811,10 @@ namespace NovaFSR
             _lcdInternalRes = new TextBlock
             {
                 Text = "1707×960",
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontFamily = TitaniumFonts.Mono,
                 FontSize = 23,
                 Foreground = TitaniumPalette.LcdAmber,
-                Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0x90, 0x1D), ShadowDepth = 0, BlurRadius = 9, Opacity = 0.30 }
+                Effect = new DropShadowEffect { Color = TitaniumPalette.LcdGlowColor, ShadowDepth = 0, BlurRadius = 9, Opacity = 0.30 }
             };
             intVb.Child = _lcdInternalRes;
             internalSp.Children.Add(intVb);
@@ -766,7 +838,7 @@ namespace NovaFSR
             outputSp.Children.Add(new TextBlock
             {
                 Text = "输出分辨率",
-                FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
+                FontFamily = TitaniumFonts.Sans,
                 FontSize = 12,
                 Foreground = TitaniumPalette.LcdAmberDim,
                 Margin = new Thickness(0, 0, 0, 3),
@@ -781,10 +853,10 @@ namespace NovaFSR
             _lcdOutputRes = new TextBlock
             {
                 Text = "2560×1440",
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontFamily = TitaniumFonts.Mono,
                 FontSize = 23,
                 Foreground = TitaniumPalette.LcdAmber,
-                Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0x90, 0x1D), ShadowDepth = 0, BlurRadius = 9, Opacity = 0.30 }
+                Effect = new DropShadowEffect { Color = TitaniumPalette.LcdGlowColor, ShadowDepth = 0, BlurRadius = 9, Opacity = 0.30 }
             };
             outVb.Child = _lcdOutputRes;
             outputSp.Children.Add(outVb);
@@ -810,7 +882,7 @@ namespace NovaFSR
             {
                 BorderBrush = TitaniumPalette.SeamDark,
                 BorderThickness = new Thickness(0, 1, 0, 0),
-                Background = TitaniumPalette.Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF))
+                Background = TitaniumPalette.FooterTintBg
             };
 
             var innerSeam = new Border
@@ -835,6 +907,7 @@ namespace NovaFSR
             var guardLabel = new TextBlock
             {
                 Text = "兼容与恢复",
+                FontFamily = TitaniumFonts.Serif,
                 FontSize = 14,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.Ink,
@@ -843,16 +916,16 @@ namespace NovaFSR
             _txtGuardCount = new TextBlock
             {
                 Text = "2/2",
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontFamily = TitaniumFonts.Mono,
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = TitaniumPalette.Hex("#3B3D39")
+                Foreground = TitaniumPalette.BadgeText
             };
             var countBadge = new Border
             {
                 CornerRadius = new CornerRadius(4),
-                Background = TitaniumPalette.Freeze(Color.FromArgb(0x14, 0x26, 0x27, 0x22)),
-                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x28, 0x14, 0x18, 0x13)),
+                Background = TitaniumPalette.BadgeBg,
+                BorderBrush = TitaniumPalette.BadgeBorder,
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(6, 1.5, 6, 1.5),
                 Margin = new Thickness(9, 0, 0, 0),
@@ -891,8 +964,8 @@ namespace NovaFSR
                 Width = 9.5,
                 Height = 9.5,
                 CornerRadius = new CornerRadius(5),
-                Background = TitaniumPalette.Hex("#767971"),
-                BorderBrush = TitaniumPalette.Hex("#353632"),
+                Background = TitaniumPalette.LedOffBg,
+                BorderBrush = TitaniumPalette.LedOffBorder,
                 BorderThickness = new Thickness(1),
                 Margin = new Thickness(0, 0, 24, 0),
                 VerticalAlignment = VerticalAlignment.Center
@@ -916,7 +989,7 @@ namespace NovaFSR
         {
             var veil = new Grid
             {
-                Background = TitaniumPalette.Freeze(Color.FromArgb(0x70, 0x05, 0x08, 0x12)),
+                Background = TitaniumPalette.OverlayVeilBg,
                 Visibility = Visibility.Collapsed
             };
             veil.MouseLeftButtonDown += (s, e) =>
@@ -932,16 +1005,16 @@ namespace NovaFSR
                 Width = 400,
                 MaxHeight = 530,
                 CornerRadius = new CornerRadius(16),
-                BorderBrush = TitaniumPalette.Hex("#D0D0CB"),
+                BorderBrush = TitaniumPalette.SheetBorder,
                 BorderThickness = new Thickness(1),
-                Background = TitaniumPalette.Grad("#F0F0EC", "#D6D7D3", 0.0, 0.0, 0.65, 1.0),
+                Background = TitaniumPalette.SheetBgBrush(),
                 Padding = new Thickness(22, 18, 22, 20),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Effect = new DropShadowEffect
                 {
                     Color = Colors.Black,
-                    Opacity = 0.28,
+                    Opacity = TitaniumPalette.IsDarkTheme ? 0.55 : 0.28,
                     BlurRadius = 28,
                     ShadowDepth = 10,
                     Direction = 270
@@ -959,7 +1032,8 @@ namespace NovaFSR
             _overlayTitle = new TextBlock
             {
                 Text = "面板",
-                FontSize = 17,
+                FontFamily = TitaniumFonts.Serif,
+                FontSize = 17.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.Ink,
                 VerticalAlignment = VerticalAlignment.Center
@@ -987,7 +1061,7 @@ namespace NovaFSR
             bd.AppendChild(cp);
             plainTpl.VisualTree = bd;
             var hov = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hov.Setters.Add(new Setter(Border.BackgroundProperty, TitaniumPalette.Freeze(Color.FromArgb(0x18, 0x22, 0x23, 0x20)), "bd"));
+            hov.Setters.Add(new Setter(Border.BackgroundProperty, TitaniumPalette.CloseBtnHoverBg, "bd"));
             plainTpl.Triggers.Add(hov);
             btnCloseSheet.Template = plainTpl;
             _btnCloseOverlaySheet = btnCloseSheet;
@@ -1010,61 +1084,229 @@ namespace NovaFSR
             return veil;
         }
 
-        private Grid BuildResizeGrips()
-        {
-            var g = new Grid { IsHitTestVisible = true };
-            // Bottom-right corner resize grip (subtle, keeps rounded chrome clean)
-            g.Children.Add(MakeEdgeGrip(Cursors.SizeWE, HorizontalAlignment.Left, VerticalAlignment.Stretch, 5, double.NaN, -1, 0));
-            g.Children.Add(MakeEdgeGrip(Cursors.SizeWE, HorizontalAlignment.Right, VerticalAlignment.Stretch, 5, double.NaN, 1, 0));
-            g.Children.Add(MakeEdgeGrip(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Top, double.NaN, 5, 0, -1));
-            g.Children.Add(MakeEdgeGrip(Cursors.SizeNS, HorizontalAlignment.Stretch, VerticalAlignment.Bottom, double.NaN, 5, 0, 1));
-            g.Children.Add(MakeEdgeGrip(Cursors.SizeNWSE, HorizontalAlignment.Right, VerticalAlignment.Bottom, 14, 14, 1, 1));
-            return g;
-        }
-
-        private Thumb MakeEdgeGrip(Cursor cursor, HorizontalAlignment ha, VerticalAlignment va, double w, double h, int dxSign, int dySign)
-        {
-            var t = new Thumb
-            {
-                Cursor = cursor,
-                HorizontalAlignment = ha,
-                VerticalAlignment = va,
-                Width = w,
-                Height = h,
-                Opacity = 0,
-                Background = Brushes.Transparent
-            };
-            t.DragDelta += (s, e) =>
-            {
-                if (dxSign > 0)
-                {
-                    Width = Math.Max(MinWidth, Width + e.HorizontalChange);
-                }
-                else if (dxSign < 0)
-                {
-                    double newW = Math.Max(MinWidth, Width - e.HorizontalChange);
-                    double delta = Width - newW;
-                    Left += delta;
-                    Width = newW;
-                }
-                if (dySign > 0)
-                {
-                    Height = Math.Max(MinHeight, Height + e.VerticalChange);
-                }
-                else if (dySign < 0)
-                {
-                    double newH = Math.Max(MinHeight, Height - e.VerticalChange);
-                    double delta = Height - newH;
-                    Top += delta;
-                    Height = newH;
-                }
-            };
-            return t;
-        }
-
         private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
         {
             ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width);
+        }
+
+        private void OnWindowStateChanged(object sender, EventArgs e)
+        {
+            ApplyWindowStateChrome();
+        }
+
+        private void ApplyWindowStateChrome()
+        {
+            if (_chassisBorder == null) return;
+            if (WindowState == WindowState.Maximized)
+            {
+                _chassisBorder.Margin = new Thickness(7);
+                _chassisBorder.CornerRadius = new CornerRadius(0);
+            }
+            else
+            {
+                _chassisBorder.Margin = new Thickness(0);
+                _chassisBorder.CornerRadius = new CornerRadius(NativeWin32.IsWindows11OrGreater() ? 8.0 : 0.0);
+            }
+        }
+
+        private void BuildThemeBackdropLayers(Grid chassisLayers, double innerRad)
+        {
+            BitmapSource customWp = null;
+            if (!string.IsNullOrWhiteSpace(_settings.CustomWallpaperPath))
+            {
+                customWp = TitaniumTextures.LoadCustomWallpaper(_settings.CustomWallpaperPath);
+            }
+
+            if (customWp != null)
+            {
+                double wpOp = _settings.CustomWallpaperOpacity;
+                if (wpOp < 0.15) wpOp = 0.15;
+                if (wpOp > 0.85) wpOp = 0.85;
+
+                var wpImg = new Image
+                {
+                    Source = customWp,
+                    Stretch = Stretch.UniformToFill,
+                    Opacity = wpOp,
+                    IsHitTestVisible = false
+                };
+                RenderOptions.SetBitmapScalingMode(wpImg, BitmapScalingMode.HighQuality);
+                chassisLayers.Children.Add(wpImg);
+
+                if (_currentTheme == UiThemeKind.Hermes)
+                {
+                    var bloom = new RadialGradientBrush
+                    {
+                        Center = new Point(0.50, 0.05),
+                        GradientOrigin = new Point(0.50, 0.05),
+                        RadiusX = 0.72,
+                        RadiusY = 0.65
+                    };
+                    bloom.GradientStops.Add(new GradientStop(Color.FromArgb(0x48, 0x00, 0x20, 0xF2), 0.0));
+                    bloom.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0x07, 0x07, 0x1A), 1.0));
+                    bloom.Freeze();
+                    chassisLayers.Children.Add(new Rectangle { Fill = TitaniumPalette.Freeze(Color.FromArgb(0x7E, 0x07, 0x07, 0x1A)), RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+                    chassisLayers.Children.Add(new Rectangle { Fill = bloom, RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+                }
+                else if (_currentTheme == UiThemeKind.Y2K)
+                {
+                    var cyanGlow = new RadialGradientBrush { Center = new Point(0.16, 0.14), GradientOrigin = new Point(0.16, 0.14), RadiusX = 0.58, RadiusY = 0.62 };
+                    cyanGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x52, 0x68, 0xE8, 0xFF), 0.0));
+                    cyanGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0x68, 0xE8, 0xFF), 1.0));
+                    cyanGlow.Freeze();
+                    chassisLayers.Children.Add(new Rectangle { Fill = TitaniumPalette.Freeze(Color.FromArgb(0x64, 0xE2, 0xF0, 0xFF)), RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+                    chassisLayers.Children.Add(new Rectangle { Fill = cyanGlow, RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+                    chassisLayers.Children.Add(new Border
+                    {
+                        Height = 140,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        CornerRadius = new CornerRadius(innerRad, innerRad, 110, 110),
+                        Margin = new Thickness(4, 2, 4, 0),
+                        Background = TitaniumPalette.Grad("#64FFFFFF", "#00FFFFFF", 0, 0, 0, 1),
+                        IsHitTestVisible = false
+                    });
+                }
+                else if (_currentTheme == UiThemeKind.MacGlass)
+                {
+                    chassisLayers.Children.Add(new Rectangle { Fill = TitaniumPalette.Freeze(Color.FromArgb(0x58, 0xF5, 0xF8, 0xFC)), RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+                    chassisLayers.Children.Add(new Border
+                    {
+                        Height = 115,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        Background = TitaniumPalette.Grad("#44FFFFFF", "#00FFFFFF", 0, 0, 0, 1),
+                        IsHitTestVisible = false
+                    });
+                }
+                else
+                {
+                    chassisLayers.Children.Add(new Rectangle { Fill = TitaniumPalette.Freeze(Color.FromArgb(0x84, 0xE2, 0xE2, 0xDF)), RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+                }
+
+                chassisLayers.Children.Add(new Rectangle
+                {
+                    Fill = TitaniumTextures.GetBrushedMetalBrush(),
+                    RadiusX = innerRad,
+                    RadiusY = innerRad,
+                    Opacity = _currentTheme == UiThemeKind.MacGlass ? 0.25 : 0.60,
+                    IsHitTestVisible = false
+                });
+                return;
+            }
+
+            if (_currentTheme == UiThemeKind.Hermes)
+            {
+                var wp = TitaniumTextures.GetHermesBackdropImage();
+                if (wp != null)
+                {
+                    chassisLayers.Children.Add(new Image
+                    {
+                        Source = wp,
+                        Stretch = Stretch.UniformToFill,
+                        Opacity = 0.44,
+                        IsHitTestVisible = false
+                    });
+                }
+
+                var bloom = new RadialGradientBrush
+                {
+                    Center = new Point(0.50, 0.05),
+                    GradientOrigin = new Point(0.50, 0.05),
+                    RadiusX = 0.72,
+                    RadiusY = 0.65
+                };
+                bloom.GradientStops.Add(new GradientStop(Color.FromArgb(0x52, 0x00, 0x20, 0xF2), 0.0));
+                bloom.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0x07, 0x07, 0x1A), 1.0));
+                bloom.Freeze();
+                chassisLayers.Children.Add(new Rectangle { Fill = bloom, RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+
+                var vig = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+                vig.GradientStops.Add(new GradientStop(Color.FromArgb(0x46, 0x07, 0x07, 0x1A), 0.0));
+                vig.GradientStops.Add(new GradientStop(Color.FromArgb(0x88, 0x05, 0x06, 0x16), 0.55));
+                vig.GradientStops.Add(new GradientStop(Color.FromArgb(0xC8, 0x04, 0x04, 0x12), 1.0));
+                vig.Freeze();
+                chassisLayers.Children.Add(new Rectangle { Fill = vig, RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+
+                chassisLayers.Children.Add(new Rectangle { Fill = TitaniumTextures.GetBrushedMetalBrush(), RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+            }
+            else if (_currentTheme == UiThemeKind.Y2K)
+            {
+                var cyanGlow = new RadialGradientBrush
+                {
+                    Center = new Point(0.16, 0.14),
+                    GradientOrigin = new Point(0.16, 0.14),
+                    RadiusX = 0.58,
+                    RadiusY = 0.62
+                };
+                cyanGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x78, 0x68, 0xE8, 0xFF), 0.0));
+                cyanGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0x68, 0xE8, 0xFF), 1.0));
+                cyanGlow.Freeze();
+                chassisLayers.Children.Add(new Rectangle { Fill = cyanGlow, RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+
+                var lilacGlow = new RadialGradientBrush
+                {
+                    Center = new Point(0.86, 0.84),
+                    GradientOrigin = new Point(0.86, 0.84),
+                    RadiusX = 0.60,
+                    RadiusY = 0.60
+                };
+                lilacGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x64, 0xC8, 0xA6, 0xFF), 0.0));
+                lilacGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0xC8, 0xA6, 0xFF), 1.0));
+                lilacGlow.Freeze();
+                chassisLayers.Children.Add(new Rectangle { Fill = lilacGlow, RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+
+                var periGlow = new RadialGradientBrush
+                {
+                    Center = new Point(0.76, 0.16),
+                    GradientOrigin = new Point(0.76, 0.16),
+                    RadiusX = 0.45,
+                    RadiusY = 0.48
+                };
+                periGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x52, 0x82, 0xB8, 0xFF), 0.0));
+                periGlow.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0x82, 0xB8, 0xFF), 1.0));
+                periGlow.Freeze();
+                chassisLayers.Children.Add(new Rectangle { Fill = periGlow, RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+
+                var domeHighlight = new Border
+                {
+                    Height = 165,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    CornerRadius = new CornerRadius(innerRad, innerRad, 120, 120),
+                    Margin = new Thickness(6, 2, 6, 0),
+                    Background = TitaniumPalette.Grad("#7CFFFFFF", "#00FFFFFF", 0, 0, 0, 1),
+                    IsHitTestVisible = false
+                };
+                chassisLayers.Children.Add(domeHighlight);
+                chassisLayers.Children.Add(new Rectangle { Fill = TitaniumTextures.GetBrushedMetalBrush(), RadiusX = innerRad, RadiusY = innerRad, IsHitTestVisible = false });
+            }
+            else if (_currentTheme == UiThemeKind.MacGlass)
+            {
+                // True hardware-accelerated transparent macOS glass over Win11 DWM Acrylic backdrop
+                chassisLayers.Children.Add(new Border
+                {
+                    Height = 115,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Background = TitaniumPalette.Grad("#4CFFFFFF", "#00FFFFFF", 0, 0, 0, 1),
+                    IsHitTestVisible = false
+                });
+                chassisLayers.Children.Add(new Rectangle
+                {
+                    Fill = TitaniumTextures.GetBrushedMetalBrush(),
+                    RadiusX = innerRad,
+                    RadiusY = innerRad,
+                    Opacity = 0.22,
+                    IsHitTestVisible = false
+                });
+            }
+            else
+            {
+                chassisLayers.Children.Add(new Rectangle
+                {
+                    Fill = TitaniumTextures.GetBrushedMetalBrush(),
+                    RadiusX = innerRad,
+                    RadiusY = innerRad,
+                    IsHitTestVisible = false
+                });
+            }
         }
 
         private void ApplyResponsiveLayout(double width)
@@ -1089,18 +1331,19 @@ namespace NovaFSR
 
             if (_ventGrid != null)
             {
-                if (veryNarrow)
+                if (width < 760)
                 {
-                    _ventGrid.Width = 108;
-                    _ventGrid.Height = 27;
+                    _ventGrid.Visibility = Visibility.Collapsed;
                 }
-                else if (compact)
+                else if (width < 860)
                 {
-                    _ventGrid.Width = 126;
+                    _ventGrid.Visibility = Visibility.Visible;
+                    _ventGrid.Width = 108;
                     _ventGrid.Height = 27;
                 }
                 else
                 {
+                    _ventGrid.Visibility = Visibility.Visible;
                     _ventGrid.Width = 189;
                     _ventGrid.Height = 36;
                 }
@@ -1171,7 +1414,11 @@ namespace NovaFSR
             _overlaySheet.Width = Math.Min(width, Math.Max(320, (ActualWidth > 0 ? ActualWidth : Width) - 48));
             _overlayBody.Content = body;
             _overlayVeil.Visibility = Visibility.Visible;
-            if (_overlayBlur != null) _overlayBlur.Radius = 7;
+            if (_mainPanelGrid != null && _overlayBlur != null)
+            {
+                _overlayBlur.Radius = 7;
+                _mainPanelGrid.Effect = _overlayBlur;
+            }
         }
 
         private void CloseOverlaySheet()
@@ -1182,7 +1429,7 @@ namespace NovaFSR
                 _btnCloseOverlaySheet.Visibility = Visibility.Visible;
             _overlayVeil.Visibility = Visibility.Collapsed;
             _overlayBody.Content = null;
-            if (_overlayBlur != null) _overlayBlur.Radius = 0;
+            if (_mainPanelGrid != null) _mainPanelGrid.Effect = null;
             if (_overlayRestoreFocus != null)
             {
                 try { _overlayRestoreFocus.Focus(); } catch { }
@@ -1280,7 +1527,7 @@ namespace NovaFSR
         {
             var bd = new Border
             {
-                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x36, 0x88, 0x88, 0x88)),
+                BorderBrush = TitaniumPalette.RowDivider,
                 BorderThickness = new Thickness(0, 0, 0, 1),
                 Padding = new Thickness(0, 13, 0, 13)
             };
@@ -1315,6 +1562,7 @@ namespace NovaFSR
                 Text =
                     "启用期间驱动数字签名会临时失效，联网反作弊游戏并非零风险；游玩结束后请及时恢复原版驱动。\n\n" +
                     "NovaFSR 基于 GPL-3.0 完全免费开源（作者：时一Five），从未收费售卖。如花钱购买请立即申请退款并举报倒卖商。",
+                FontFamily = TitaniumFonts.Serif,
                 FontSize = 13.5,
                 LineHeight = 22,
                 Foreground = TitaniumPalette.Muted,
@@ -1404,6 +1652,19 @@ namespace NovaFSR
             bool crashFix = _isPreviewSnapshotMode ? _snapSafe : _settings.EnableDeltaForceCrashFix;
             bool bootHeal = _isPreviewSnapshotMode ? _snapRecover : _settings.EnableBootSelfHeal;
 
+            SmartAppControlState sac = _isPreviewSnapshotMode
+                ? SmartAppControlState.NotApplicable
+                : DriverEngine.GetSmartAppControlState();
+            string dummyUmd;
+            FsrOverrideState fsrOvr = (!_isPreviewSnapshotMode && _selectedGpu != null)
+                ? DriverEngine.GetGpuFsrOverrideState(_selectedGpu, out dummyUmd)
+                : FsrOverrideState.Unknown;
+            bool showSacWarn = (sac == SmartAppControlState.On);
+            bool showFsrOvrOption = !_isPreviewSnapshotMode &&
+                _selectedGpu != null &&
+                !_selectedGpu.IsLikelyIntegrated &&
+                (fsrOvr == FsrOverrideState.Missing || fsrOvr == FsrOverrideState.Disabled);
+
             var sp = new StackPanel();
             sp.Children.Add(new TextBlock
             {
@@ -1413,14 +1674,110 @@ namespace NovaFSR
                 LineHeight = 22,
                 Foreground = TitaniumPalette.Muted,
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 18)
+                Margin = new Thickness(0, 0, 0, 14)
             });
+
+            if (showSacWarn)
+            {
+                var sacCard = new Border
+                {
+                    Background = TitaniumPalette.WarnCardBg,
+                    BorderBrush = TitaniumPalette.WarnCardBorder,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Margin = new Thickness(0, 0, 0, 12)
+                };
+                var sacSp = new StackPanel();
+                sacSp.Children.Add(new TextBlock
+                {
+                    Text = "检测到 Windows 11「智能应用控制」已开启",
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = TitaniumPalette.PopOrangeDark,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                sacSp.Children.Add(new TextBlock
+                {
+                    Text = "该系统策略会直接阻止游戏加载修补后的 amdxcffx64.dll（加杀软白名单无效），导致 FSR 4 升频无法激活。请先关闭：设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置。",
+                    FontSize = 11.5,
+                    LineHeight = 18,
+                    Foreground = TitaniumPalette.Ink,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 4, 0, 8)
+                });
+                var openSecBtn = TitaniumUiFactory.CreateMechanicalSilverButton("打开 Windows 安全中心", 168, 30, 6, 12);
+                openSecBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                openSecBtn.Click += (s, e) =>
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo("windowsdefender://appbrowser") { UseShellExecute = true });
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo("ms-settings:windowsdefender") { UseShellExecute = true });
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(this, "无法自动打开 Windows 安全中心，请手动前往：设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制。\n\n" + ex.Message,
+                                "提示 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
+                    }
+                };
+                sacSp.Children.Add(openSecBtn);
+                sacCard.Child = sacSp;
+                sp.Children.Add(sacCard);
+            }
+
+            CheckBox chkFsrOvr = null;
+            if (showFsrOvrOption)
+            {
+                var ovrCard = new Border
+                {
+                    Background = TitaniumPalette.CardBg,
+                    BorderBrush = TitaniumPalette.CardBorder,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Margin = new Thickness(0, 0, 0, 14)
+                };
+                var ovrSp = new StackPanel();
+                chkFsrOvr = new CheckBox
+                {
+                    Content = new TextBlock
+                    {
+                        Text = "同步开启驱动级 FSR 4 开关（UMD\\FsrOverride）",
+                        FontSize = 12.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = TitaniumPalette.Ink,
+                        TextWrapping = TextWrapping.Wrap
+                    },
+                    IsChecked = true,
+                    VerticalContentAlignment = VerticalAlignment.Center
+                };
+                ovrSp.Children.Add(chkFsrOvr);
+                ovrSp.Children.Add(new TextBlock
+                {
+                    Text = "检测到该显卡未开启驱动级 FSR 4 升级开关（常见于 AMD 最小化/仅驱动安装），勾选后将自动开启以确保游戏内生效。",
+                    FontSize = 11.5,
+                    LineHeight = 17,
+                    Foreground = TitaniumPalette.Muted,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(22, 4, 0, 0)
+                });
+                ovrCard.Child = ovrSp;
+                sp.Children.Add(ovrCard);
+            }
 
             TextBlock okLbl;
             var btnApply = CreateSheetPrimaryOrangeButton("确认启用", 44, out okLbl);
             btnApply.Click += async (s, e) =>
             {
                 btnApply.IsEnabled = false;
+                bool autoEnableFsrOvr = (chkFsrOvr != null && chkFsrOvr.IsChecked == true);
                 CloseOverlaySheet();
                 if (!_isPreviewSnapshotMode)
                 {
@@ -1429,12 +1786,25 @@ namespace NovaFSR
                         _settings.RiskAcknowledged = true;
                         DriverEngine.SaveSettings(_settings);
                     }
-                    await ExecuteApplyAsync();
+                    await ExecuteApplyAsync(autoEnableFsrOvr);
                 }
             };
             sp.Children.Add(btnApply);
 
-            ShowOverlaySheet("confirm", "应用超分设置", sp, 396);
+            if (showSacWarn || showFsrOvrOption)
+            {
+                var sv = new ScrollViewer
+                {
+                    MaxHeight = 460,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    Content = sp
+                };
+                ShowOverlaySheet("confirm", "应用超分设置", sv, 430);
+            }
+            else
+            {
+                ShowOverlaySheet("confirm", "应用超分设置", sp, 396);
+            }
         }
 
         private void OpenRestoreConfirmSheet(bool cleanupOnly)
@@ -1519,8 +1889,8 @@ namespace NovaFSR
 
             var detailBox = new Border
             {
-                Background = TitaniumPalette.Hex("#EFEFE9"),
-                BorderBrush = TitaniumPalette.Hex("#BDBFB9"),
+                Background = TitaniumPalette.CardBg,
+                BorderBrush = TitaniumPalette.CardBorder,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(11, 9, 11, 9),
@@ -1625,8 +1995,8 @@ namespace NovaFSR
 
             var box = new Border
             {
-                Background = TitaniumPalette.Hex("#EFEFE9"),
-                BorderBrush = TitaniumPalette.Hex("#BDBFB9"),
+                Background = TitaniumPalette.CardBg,
+                BorderBrush = TitaniumPalette.CardBorder,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(11, 9, 11, 9),
@@ -1672,16 +2042,18 @@ namespace NovaFSR
                 Height = height,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 Cursor = Cursors.Hand,
+                FontFamily = TitaniumFonts.Serif,
                 FontSize = 14,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = TitaniumPalette.Hex("#1A130D")
+                Foreground = TitaniumPalette.SheetPrimaryText
             };
             lbl = new TextBlock
             {
                 Text = text,
+                FontFamily = TitaniumFonts.Serif,
                 FontSize = 14,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = TitaniumPalette.Hex("#1A130D"),
+                Foreground = TitaniumPalette.SheetPrimaryText,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -1692,13 +2064,13 @@ namespace NovaFSR
             root.Name = "root";
             var rim = new FrameworkElementFactory(typeof(Border));
             rim.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
-            rim.SetValue(Border.BackgroundProperty, TitaniumPalette.Hex("#AD4317"));
+            rim.SetValue(Border.BackgroundProperty, TitaniumPalette.SheetPrimaryRim);
             rim.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 0));
 
             var cap = new FrameworkElementFactory(typeof(Border));
             cap.Name = "cap";
             cap.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
-            cap.SetValue(Border.BackgroundProperty, TitaniumPalette.Grad("#FF9656", "#F55B19", 0, 0, 0, 1));
+            cap.SetValue(Border.BackgroundProperty, TitaniumPalette.SheetPrimaryOrangeBrush());
             cap.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 0, 2));
             var cp = new FrameworkElementFactory(typeof(ContentPresenter));
             cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
@@ -1710,7 +2082,7 @@ namespace NovaFSR
             tpl.VisualTree = root;
 
             var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(Border.BackgroundProperty, TitaniumPalette.Grad("#FFA268", "#FA6A2A", 0, 0, 0, 1), "cap"));
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, TitaniumPalette.SheetPrimaryOrangeHoverBrush(), "cap"));
             tpl.Triggers.Add(hover);
 
             var pressed = new Trigger { Property = ButtonBase.IsPressedProperty, Value = true };
@@ -1751,11 +2123,18 @@ namespace NovaFSR
                     bool isGCorrupted = g.Scan != null && g.Scan.State == PatchScanState.Corrupted;
                     bool hasBk = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(g));
                     string repairPath = isGCorrupted ? await Task.Run(() => DriverEngine.FindRepairableBackupFor(g)) : "";
+                    FsrOverrideState fsrOvr = await Task.Run(() =>
+                    {
+                        string umdDummy;
+                        return DriverEngine.GetGpuFsrOverrideState(g, out umdDummy);
+                    });
                     if (!ReferenceEquals(_selectedGpu, g)) return;
                     _spoofStatus = spoofSt;
                     _hasRecoverableBackup = hasBk;
                     _repairableBackupPath = repairPath ?? "";
                     _hasRepairableBackup = !string.IsNullOrEmpty(_repairableBackupPath);
+                    _fsrOverrideState = fsrOvr;
+                    UpdateFsrOverrideUi(_fsrOverrideState);
                     UpdateDashboardUi();
                     UpdateSpoofUi();
                 }
@@ -1774,18 +2153,37 @@ namespace NovaFSR
             _btnCleanCache.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await CleanShaderCachesAsync(); };
             rows.Children.Add(CreateToolRow("AMD 着色器缓存", _btnCleanCache, null));
 
-            _txtTdrStatus = new TextBlock { Text = "驱动超时：检测中", FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center };
-            _btnToggleTdr = TitaniumUiFactory.CreateMechanicalSilverButton("放宽至 8s", 90, 32, 6, 12);
+            _txtTdrStatus = new TextBlock { Text = _cachedTdrText, FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center };
+            _btnToggleTdr = TitaniumUiFactory.CreateMechanicalSilverButton(_cachedTdrExtended ? "恢复默认" : "放宽至 8s", 90, 32, 6, 12);
+            _btnToggleTdr.Tag = _cachedTdrExtended;
             _btnToggleTdr.Click += (s, e) => { if (!_isPreviewSnapshotMode) ToggleTdrDelay(); };
             rows.Children.Add(CreateToolRowCustom(_txtTdrStatus, _btnToggleTdr));
 
-            _txtWatermarkStatus = new TextBlock { Text = "超分模型水印：检测中", FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center };
-            _btnToggleWatermark = TitaniumUiFactory.CreateMechanicalSilverButton("开启水印", 90, 32, 6, 12);
+            _txtWatermarkStatus = new TextBlock { Text = _cachedWatermarkText, FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center };
+            _btnToggleWatermark = TitaniumUiFactory.CreateMechanicalSilverButton(_cachedWatermarkEnabled ? "关闭水印" : "开启水印", 90, 32, 6, 12);
+            _btnToggleWatermark.Tag = _cachedWatermarkEnabled;
             _btnToggleWatermark.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await ToggleWatermarkAsync(); };
             rows.Children.Add(CreateToolRowCustom(_txtWatermarkStatus, _btnToggleWatermark));
 
-            _txtWuStatus = new TextBlock { Text = "Win 驱动自动更新：检测中", FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
-            _btnToggleWu = TitaniumUiFactory.CreateMechanicalSilverButton("禁止更新", 90, 32, 6, 12);
+            var ovrLeft = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            _txtFsrOverrideStatus = new TextBlock { Text = "驱动级 FSR 4 开关：检测中", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = TitaniumPalette.Ink, TextWrapping = TextWrapping.Wrap };
+            ovrLeft.Children.Add(_txtFsrOverrideStatus);
+            ovrLeft.Children.Add(new TextBlock
+            {
+                Text = "控制 UMD\\FsrOverride；AMD 最小化或仅驱动安装时需开启",
+                FontSize = 11,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 8, 0)
+            });
+            _btnToggleFsrOverride = TitaniumUiFactory.CreateMechanicalSilverButton("开启开关", 90, 32, 6, 12);
+            _btnToggleFsrOverride.VerticalAlignment = VerticalAlignment.Center;
+            _btnToggleFsrOverride.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await ToggleFsrOverrideAsync(); };
+            rows.Children.Add(CreateToolRowCustom(ovrLeft, _btnToggleFsrOverride));
+
+            _txtWuStatus = new TextBlock { Text = _cachedWuText, FontSize = 13, Foreground = TitaniumPalette.Ink, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+            _btnToggleWu = TitaniumUiFactory.CreateMechanicalSilverButton(_cachedWuBlocked ? "恢复默认" : "禁止更新", 90, 32, 6, 12);
+            _btnToggleWu.Tag = _cachedWuBlocked;
             _btnToggleWu.Click += (s, e) => { if (!_isPreviewSnapshotMode) ToggleWuDriverUpdate(); };
             rows.Children.Add(CreateToolRowCustom(_txtWuStatus, _btnToggleWu));
 
@@ -1813,7 +2211,7 @@ namespace NovaFSR
 
             var diagInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             diagInfo.Children.Add(new TextBlock { Text = "游戏 FSR 3.1 签名诊断", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = TitaniumPalette.Ink });
-            _txtDiagHint = new TextBlock { Text = "拖入游戏目录至主窗口，或点击选择。", FontSize = 11.5, Foreground = TitaniumPalette.Muted, Margin = new Thickness(0, 2, 8, 0), TextWrapping = TextWrapping.Wrap };
+            _txtDiagHint = new TextBlock { Text = _cachedDiagHint, FontSize = 11.5, Foreground = TitaniumPalette.Muted, Margin = new Thickness(0, 2, 8, 0), TextWrapping = TextWrapping.Wrap };
             diagInfo.Children.Add(_txtDiagHint);
             diagHead.Children.Add(diagInfo);
 
@@ -1856,7 +2254,7 @@ namespace NovaFSR
         {
             var bd = new Border
             {
-                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x36, 0x88, 0x88, 0x88)),
+                BorderBrush = TitaniumPalette.RowDivider,
                 BorderThickness = new Thickness(0, 0, 0, 1),
                 Padding = new Thickness(0, 9, 0, 9)
             };
@@ -1887,7 +2285,7 @@ namespace NovaFSR
             var frame = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                BorderBrush = TitaniumPalette.Hex("#22231F"),
+                BorderBrush = TitaniumPalette.LcdBezelBorder,
                 BorderThickness = new Thickness(3),
                 Background = TitaniumPalette.LcdBgBrush(),
                 Margin = new Thickness(0, 0, 0, 12)
@@ -1896,7 +2294,7 @@ namespace NovaFSR
             {
                 IsReadOnly = true,
                 Padding = new Thickness(12, 10, 12, 10),
-                FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
+                FontFamily = TitaniumFonts.Mono,
                 FontSize = 11.5,
                 Background = Brushes.Transparent,
                 Foreground = TitaniumPalette.LcdAmberDim,
@@ -1994,6 +2392,603 @@ namespace NovaFSR
             ShowOverlaySheet("logs", "运行日志与诊断", _logsContentHost, 580);
         }
 
+        // ==================== Sheet 7: 外观与交互 ====================
+        private void OpenAppearanceSheet()
+        {
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text = "先选主题风格，再按喜好切换强调色或叠加自定义背景壁纸（实时生效并自动保存）。",
+                FontSize = 11.5,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            // Block 1: 2x2 Theme Cards
+            var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(8) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var c0 = CreateThemePreviewCard(UiThemeKind.Default, "默认", "钛银工业 · 琥珀液晶");
+            var c1 = CreateThemePreviewCard(UiThemeKind.Hermes, "Hermes Agent", "苍穹王座 · 深靛电蓝");
+            var c2 = CreateThemePreviewCard(UiThemeKind.Y2K, "千禧年 Y2K", "液态玻璃 · 珠光水蓝");
+            var c3 = CreateThemePreviewCard(UiThemeKind.MacGlass, "Mac 毛玻璃", "原生透明 · 霜雾磨砂");
+
+            Grid.SetRow(c0, 0); Grid.SetColumn(c0, 0);
+            Grid.SetRow(c1, 0); Grid.SetColumn(c1, 2);
+            Grid.SetRow(c2, 2); Grid.SetColumn(c2, 0);
+            Grid.SetRow(c3, 2); Grid.SetColumn(c3, 2);
+            grid.Children.Add(c0);
+            grid.Children.Add(c1);
+            grid.Children.Add(c2);
+            grid.Children.Add(c3);
+            sp.Children.Add(grid);
+
+            // Block 2: Preset Accent Color Swatches (no complex picker)
+            var curAccent = TitaniumPalette.FindAccentOption(_currentAccentKey);
+            var accentCard = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = TitaniumPalette.CardBg,
+                BorderBrush = TitaniumPalette.CardBorder,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 7, 11, 7),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            var accentSp = new StackPanel();
+            var accentHead = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            accentHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            accentHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            accentHead.Children.Add(new TextBlock
+            {
+                Text = "强调色",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var accentValTxt = new TextBlock
+            {
+                Text = curAccent.Label,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.PopOrangeDark,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(accentValTxt, 1);
+            accentHead.Children.Add(accentValTxt);
+            accentSp.Children.Add(accentHead);
+
+            var swatchRow = new WrapPanel { Orientation = Orientation.Horizontal };
+            for (int i = 0; i < TitaniumPalette.AccentPresets.Length; i++)
+            {
+                var opt = TitaniumPalette.AccentPresets[i];
+                bool isSel = string.Equals(opt.Key, curAccent.Key, StringComparison.OrdinalIgnoreCase);
+
+                var ring = new Border
+                {
+                    Width = 26,
+                    Height = 26,
+                    CornerRadius = new CornerRadius(13),
+                    BorderBrush = isSel ? (Brush)TitaniumPalette.Ink : Brushes.Transparent,
+                    BorderThickness = new Thickness(isSel ? 2.0 : 0.0),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    Background = Brushes.Transparent,
+                    Cursor = Cursors.Hand,
+                    ToolTip = opt.Label
+                };
+
+                Brush dotFill;
+                if (opt.Key == "Auto")
+                {
+                    var autoGrad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+                    autoGrad.GradientStops.Add(new GradientStop(Color.FromRgb(0xF5, 0x5B, 0x19), 0.0));
+                    autoGrad.GradientStops.Add(new GradientStop(Color.FromRgb(0x00, 0x7A, 0xFF), 0.52));
+                    autoGrad.GradientStops.Add(new GradientStop(Color.FromRgb(0x3B, 0x5B, 0xFF), 1.0));
+                    autoGrad.Freeze();
+                    dotFill = autoGrad;
+                }
+                else
+                {
+                    dotFill = TitaniumPalette.Hex(opt.HexMain);
+                }
+
+                var dot = new Border
+                {
+                    Width = 19,
+                    Height = 19,
+                    CornerRadius = new CornerRadius(9.5),
+                    Background = dotFill,
+                    BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF)),
+                    BorderThickness = new Thickness(1),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                if (isSel)
+                {
+                    Color fillCheck = opt.Key == "Amber" ? Color.FromRgb(0x1A, 0x16, 0x10) : Colors.White;
+                    dot.Child = new Ellipse
+                    {
+                        Width = 6,
+                        Height = 6,
+                        Fill = TitaniumPalette.Freeze(fillCheck),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                }
+                ring.Child = dot;
+                var capKey = opt.Key;
+                ring.MouseLeftButtonDown += (s, e) =>
+                {
+                    if (!string.Equals(_currentAccentKey, capKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ApplyAppearanceChange(_currentTheme, capKey, !_isPreviewSnapshotMode, true);
+                    }
+                };
+                swatchRow.Children.Add(ring);
+            }
+            accentSp.Children.Add(swatchRow);
+            accentCard.Child = accentSp;
+            sp.Children.Add(accentCard);
+
+            // Block 3: Custom Background Wallpaper
+            bool hasWp = !string.IsNullOrWhiteSpace(_settings.CustomWallpaperPath) && File.Exists(_settings.CustomWallpaperPath);
+            var wpCard = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = TitaniumPalette.CardBg,
+                BorderBrush = TitaniumPalette.CardBorder,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 7, 11, 7),
+                Margin = new Thickness(0, 0, 0, 9)
+            };
+            var wpSp = new StackPanel();
+            var wpTop = new Grid();
+            wpTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            wpTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var wpTextSp = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            wpTextSp.Children.Add(new TextBlock
+            {
+                Text = "自定义背景壁纸",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink
+            });
+            wpTextSp.Children.Add(new TextBlock
+            {
+                Text = hasWp ? ("当前：" + System.IO.Path.GetFileName(_settings.CustomWallpaperPath)) : "未设置（使用主题默认背景）",
+                FontSize = 10.5,
+                Foreground = TitaniumPalette.Muted,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 1, 0, 0)
+            });
+            wpTop.Children.Add(wpTextSp);
+
+            var wpBtnRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var btnPickWp = TitaniumUiFactory.CreateMechanicalSilverButton("选择图片", 74, 28, 6, 11.5);
+            btnPickWp.Margin = new Thickness(0, 0, 6, 0);
+            btnPickWp.Click += (s, e) =>
+            {
+                if (_isPreviewSnapshotMode) return;
+                PickCustomWallpaper();
+            };
+            var btnClearWp = TitaniumUiFactory.CreateMechanicalSilverButton("清除", 54, 28, 6, 11.5);
+            btnClearWp.IsEnabled = hasWp;
+            btnClearWp.Click += (s, e) =>
+            {
+                if (_isPreviewSnapshotMode) return;
+                _settings.CustomWallpaperPath = "";
+                DriverEngine.SaveSettings(_settings);
+                Log("已清除自定义背景壁纸。");
+                ApplyAppearanceChange(_currentTheme, _currentAccentKey, false, true);
+            };
+            wpBtnRow.Children.Add(btnPickWp);
+            wpBtnRow.Children.Add(btnClearWp);
+            Grid.SetColumn(wpBtnRow, 1);
+            wpTop.Children.Add(wpBtnRow);
+            wpSp.Children.Add(wpTop);
+
+            // 3 opacity stops: 柔雾 (0.28) / 均衡 (0.45) / 清晰 (0.68)
+            var opRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            opRow.Children.Add(new TextBlock
+            {
+                Text = "壁纸显色：",
+                FontSize = 11,
+                Foreground = TitaniumPalette.Muted,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            });
+            string[] opLabels = new string[] { "柔雾", "均衡", "清晰" };
+            double[] opVals = new double[] { 0.28, 0.45, 0.68 };
+            for (int i = 0; i < 3; i++)
+            {
+                string lbl = opLabels[i];
+                double val = opVals[i];
+                bool isOpAct = Math.Abs(_settings.CustomWallpaperOpacity - val) < 0.08;
+                var pillBtn = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = isOpAct ? (Brush)TitaniumPalette.PopOrange : TitaniumPalette.ChipBg,
+                    BorderBrush = isOpAct ? (Brush)TitaniumPalette.SheetPrimaryRim : TitaniumPalette.CardBorder,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(9, 2, 9, 2),
+                    Margin = new Thickness(0, 0, 6, 0),
+                    Cursor = hasWp ? Cursors.Hand : Cursors.Arrow,
+                    Opacity = hasWp ? 1.0 : 0.55,
+                    Child = new TextBlock
+                    {
+                        Text = lbl,
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = isOpAct ? TitaniumPalette.SheetPrimaryText : TitaniumPalette.Ink
+                    }
+                };
+                if (hasWp)
+                {
+                    pillBtn.MouseLeftButtonDown += (s, e) =>
+                    {
+                        _settings.CustomWallpaperOpacity = val;
+                        if (!_isPreviewSnapshotMode) DriverEngine.SaveSettings(_settings);
+                        ApplyAppearanceChange(_currentTheme, _currentAccentKey, false, true);
+                    };
+                }
+                opRow.Children.Add(pillBtn);
+            }
+            wpSp.Children.Add(opRow);
+            wpCard.Child = wpSp;
+            sp.Children.Add(wpCard);
+
+            // Block 4: Knob Acoustic Toggle
+            var soundRow = new Grid();
+            soundRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            soundRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var cbPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var cbSound = TitaniumUiFactory.CreateOrangeCheckBox(!_settings.MuteKnobSound);
+            cbSound.Margin = new Thickness(0, 0, 9, 0);
+            cbSound.Checked += (s, e) =>
+            {
+                _settings.MuteKnobSound = false;
+                KnobAcousticEngine.IsMuted = false;
+                if (!_isPreviewSnapshotMode) DriverEngine.SaveSettings(_settings);
+            };
+            cbSound.Unchecked += (s, e) =>
+            {
+                _settings.MuteKnobSound = true;
+                KnobAcousticEngine.IsMuted = true;
+                if (!_isPreviewSnapshotMode) DriverEngine.SaveSettings(_settings);
+            };
+            var lblSp = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            lblSp.Children.Add(new TextBlock
+            {
+                Text = "旋钮机械刻度阻尼音效（表冠滴答声）",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink
+            });
+            lblSp.Children.Add(new TextBlock
+            {
+                Text = "拖动或拨动右侧旋钮时播放模拟表冠阻尼与定位咔哒声",
+                FontSize = 10.5,
+                Foreground = TitaniumPalette.Muted,
+                Margin = new Thickness(0, 1, 8, 0)
+            });
+            cbPanel.Children.Add(cbSound);
+            cbPanel.Children.Add(lblSp);
+            soundRow.Children.Add(cbPanel);
+
+            var btnTest = TitaniumUiFactory.CreateMechanicalSilverButton("试听", 64, 28, 6, 11.5);
+            btnTest.VerticalAlignment = VerticalAlignment.Center;
+            btnTest.Click += (s, e) => KnobAcousticEngine.PlayPreviewSequence();
+            Grid.SetColumn(btnTest, 1);
+            soundRow.Children.Add(btnTest);
+            sp.Children.Add(soundRow);
+
+            var sv = new ScrollViewer
+            {
+                MaxHeight = 490,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = sp
+            };
+            ShowOverlaySheet("appearance", "外观与交互", sv, 536);
+        }
+
+        private void PickCustomWallpaper()
+        {
+            using (var ofd = new Forms.OpenFileDialog
+            {
+                Title = "选择自定义背景壁纸",
+                Filter = "图片文件|*.png;*.jpg;*.jpeg;*.webp;*.bmp"
+            })
+            {
+                if (ofd.ShowDialog() != Forms.DialogResult.OK) return;
+                try
+                {
+                    string srcPath = ofd.FileName;
+                    if (TitaniumTextures.LoadCustomWallpaper(srcPath) == null)
+                    {
+                        MessageBox.Show(this, "无法解码所选图片，建议使用 PNG / JPG / BMP 格式。", "壁纸格式不支持 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+                    string ext = (System.IO.Path.GetExtension(srcPath) ?? ".png").ToLowerInvariant();
+                    if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" && ext != ".bmp")
+                        ext = ".png";
+
+                    Directory.CreateDirectory(DriverEngine.WallpaperDir);
+                    string dstPath = System.IO.Path.Combine(DriverEngine.WallpaperDir, "user_bg" + ext);
+                    File.Copy(srcPath, dstPath, true);
+                    try { File.SetLastWriteTimeUtc(dstPath, DateTime.UtcNow); } catch { }
+
+                    _settings.CustomWallpaperPath = dstPath;
+                    DriverEngine.SaveSettings(_settings);
+                    Log("已设置自定义背景壁纸：" + System.IO.Path.GetFileName(srcPath));
+                    ApplyAppearanceChange(_currentTheme, _currentAccentKey, false, true);
+                }
+                catch (Exception ex)
+                {
+                    Log("设置背景壁纸失败：" + ex.Message);
+                    MessageBox.Show(this, "无法读取或保存所选图片：\n" + ex.Message, "壁纸设置失败 · NovaFSR", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+        }
+
+        private Border CreateThemePreviewCard(UiThemeKind kind, string title, string subtitle)
+        {
+            bool active = (_currentTheme == kind);
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderBrush = active ? (Brush)TitaniumPalette.PopOrange : TitaniumPalette.CardBorder,
+                BorderThickness = new Thickness(active ? 2.0 : 1.0),
+                Background = TitaniumPalette.CardBg,
+                Padding = new Thickness(8, 7, 8, 7),
+                Cursor = Cursors.Hand
+            };
+
+            var sp = new StackPanel();
+
+            var swatch = new Border
+            {
+                Height = 44,
+                CornerRadius = new CornerRadius(6),
+                ClipToBounds = true,
+                BorderThickness = new Thickness(1),
+                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x40, 0x80, 0x80, 0x80)),
+                Margin = new Thickness(0, 0, 0, 5)
+            };
+            var swGrid = new Grid();
+            Color accentColor;
+            Color miniLcdBg;
+            Color miniLcdFg;
+            if (kind == UiThemeKind.Hermes)
+            {
+                swatch.Background = TitaniumPalette.Grad("#0D0F29", "#040412", 0, 0, 1, 1);
+                var art = TitaniumTextures.GetHermesBackdropImage();
+                if (art != null)
+                    swGrid.Children.Add(new Image { Source = art, Stretch = Stretch.UniformToFill, Opacity = 0.65 });
+                accentColor = Color.FromRgb(0x3B, 0x5B, 0xFF);
+                miniLcdBg = Color.FromArgb(0xD8, 0x0A, 0x0B, 0x22);
+                miniLcdFg = Color.FromRgb(0xA5, 0xD6, 0xFF);
+            }
+            else if (kind == UiThemeKind.Y2K)
+            {
+                var bg = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+                bg.GradientStops.Add(new GradientStop(Color.FromRgb(0xDF, 0xF5, 0xFF), 0.0));
+                bg.GradientStops.Add(new GradientStop(Color.FromRgb(0xBE, 0xDA, 0xFC), 0.55));
+                bg.GradientStops.Add(new GradientStop(Color.FromRgb(0xDF, 0xD2, 0xFF), 1.0));
+                bg.Freeze();
+                swatch.Background = bg;
+                swGrid.Children.Add(new Border
+                {
+                    Height = 25,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    CornerRadius = new CornerRadius(6, 6, 40, 40),
+                    Background = TitaniumPalette.Grad("#A8FFFFFF", "#00FFFFFF", 0, 0, 0, 1)
+                });
+                accentColor = Color.FromRgb(0x00, 0x88, 0xFF);
+                miniLcdBg = Color.FromRgb(0x09, 0x1E, 0x3C);
+                miniLcdFg = Color.FromRgb(0x5C, 0xF2, 0xFF);
+            }
+            else if (kind == UiThemeKind.MacGlass)
+            {
+                // Represent true DWM Acrylic transparency over soft colorful backdrop dots
+                var bg = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+                bg.GradientStops.Add(new GradientStop(Color.FromRgb(0x58, 0xA8, 0xFF), 0.0));
+                bg.GradientStops.Add(new GradientStop(Color.FromRgb(0xB8, 0x86, 0xFF), 0.50));
+                bg.GradientStops.Add(new GradientStop(Color.FromRgb(0xFF, 0x9C, 0xA8), 1.0));
+                bg.Freeze();
+                swatch.Background = bg;
+                swGrid.Children.Add(new Rectangle { Fill = TitaniumPalette.Freeze(Color.FromArgb(0x88, 0xFA, 0xFC, 0xFF)) });
+                accentColor = Color.FromRgb(0x00, 0x7A, 0xFF);
+                miniLcdBg = Color.FromArgb(0xB8, 0x18, 0x1C, 0x26);
+                miniLcdFg = Color.FromRgb(0x64, 0xD2, 0xFF);
+            }
+            else
+            {
+                swatch.Background = TitaniumPalette.Grad("#EDEDEB", "#CDCECA", 0, 0, 1, 1);
+                accentColor = Color.FromRgb(0xF5, 0x5B, 0x19);
+                miniLcdBg = Color.FromRgb(0x18, 0x19, 0x16);
+                miniLcdFg = Color.FromRgb(0xFF, 0xB8, 0x60);
+            }
+
+            swGrid.Children.Add(new Border
+            {
+                Width = 86,
+                Height = 30,
+                CornerRadius = new CornerRadius(5),
+                Background = TitaniumPalette.Freeze(miniLcdBg),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0),
+                Child = new TextBlock
+                {
+                    Text = "RX 6800",
+                    FontFamily = TitaniumFonts.Mono,
+                    FontSize = 9.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = TitaniumPalette.Freeze(miniLcdFg),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            });
+            swGrid.Children.Add(new Ellipse
+            {
+                Width = 28,
+                Height = 28,
+                Fill = TitaniumPalette.Freeze(Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF)),
+                Stroke = TitaniumPalette.Freeze(accentColor),
+                StrokeThickness = 2.5,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 16, 0)
+            });
+            swGrid.Children.Add(new Border
+            {
+                Width = 4,
+                Height = 9,
+                CornerRadius = new CornerRadius(2),
+                Background = TitaniumPalette.Freeze(accentColor),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -13, 28, 0)
+            });
+            swatch.Child = swGrid;
+            sp.Children.Add(swatch);
+
+            var titleRow = new Grid();
+            titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            titleRow.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontFamily = TitaniumFonts.Serif,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            if (active)
+            {
+                var pill = new Border
+                {
+                    CornerRadius = new CornerRadius(4),
+                    Background = TitaniumPalette.PopOrange,
+                    Padding = new Thickness(6, 1.5, 6, 1.5),
+                    Child = new TextBlock
+                    {
+                        Text = "当前使用",
+                        FontSize = 10,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = TitaniumPalette.SheetPrimaryText
+                    }
+                };
+                Grid.SetColumn(pill, 1);
+                titleRow.Children.Add(pill);
+            }
+            sp.Children.Add(titleRow);
+
+            sp.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                FontSize = 11,
+                Foreground = TitaniumPalette.Muted,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+
+            card.Child = sp;
+            card.MouseLeftButtonDown += (s, e) =>
+            {
+                if (_currentTheme != kind)
+                {
+                    ApplyAppearanceChange(kind, _currentAccentKey, !_isPreviewSnapshotMode, true);
+                }
+            };
+            return card;
+        }
+
+        internal void ApplyThemeForVerification(UiThemeKind kind)
+        {
+            ApplyThemeForVerification(kind, "Auto", null, 0.45);
+        }
+
+        internal void ApplyThemeForVerification(UiThemeKind kind, string accentKey, string customWallpaperPath, double customWallpaperOpacity)
+        {
+            if (customWallpaperPath != null)
+            {
+                _settings.CustomWallpaperPath = customWallpaperPath;
+                _settings.CustomWallpaperOpacity = customWallpaperOpacity;
+            }
+            ApplyAppearanceChange(kind, accentKey ?? "Auto", false, false);
+        }
+
+        private void ApplyAppearanceChange(UiThemeKind kind, string accentKey, bool save, bool reopenAppearanceSheet)
+        {
+            int savedStep = _knob != null ? _knob.Step : RatioToStep(_settings.GetEffectiveQualityRatio());
+            string savedDevName = _lcdDeviceName != null ? _lcdDeviceName.Text : "AMD Radeon --";
+            string savedDrvText = _lcdDriverText != null ? _lcdDriverText.Text : "DRV --";
+            string savedStateText = _lcdStateText != null ? _lcdStateText.Text : "正在检测驱动...";
+            string savedVerText = _btnVersionChip != null && _btnVersionChip.Content != null ? _btnVersionChip.Content.ToString() : ("v" + DriverEngine.AppVersion);
+            bool hasUpdateHighlight = _cachedUpdate != null && _cachedUpdate.HasUpdate;
+
+            _currentTheme = kind;
+            _currentAccentKey = TitaniumPalette.FindAccentOption(accentKey).Key;
+            TitaniumPalette.ApplyTheme(kind, _currentAccentKey);
+            ApplyNativeWindowBackdrop();
+
+            if (save)
+            {
+                _settings.UiTheme = kind.ToString();
+                _settings.AccentColorKey = _currentAccentKey;
+                DriverEngine.SaveSettings(_settings);
+                Log(string.Format("已切换外观：{0}（强调色：{1}）",
+                    TitaniumPalette.GetThemeDisplayName(kind),
+                    TitaniumPalette.FindAccentOption(_currentAccentKey).Label));
+            }
+
+            Foreground = TitaniumPalette.Ink;
+            BuildUi();
+
+            if (_knob != null) _knob.SetStep(savedStep, false, false);
+            UpdateLcdResolutionReadout(savedStep);
+
+            if (_lcdDeviceName != null) _lcdDeviceName.Text = savedDevName;
+            if (_lcdDriverText != null) _lcdDriverText.Text = savedDrvText;
+            if (_lcdStateText != null) _lcdStateText.Text = savedStateText;
+            if (_btnVersionChip != null)
+            {
+                _btnVersionChip.Content = savedVerText;
+                if (hasUpdateHighlight) _btnVersionChip.Foreground = TitaniumPalette.PopOrangeDark;
+            }
+
+            if (_cmbGpu != null && _gpus != null && _gpus.Count > 0)
+            {
+                _suppressGpuComboEvent = true;
+                try
+                {
+                    _cmbGpu.ItemsSource = null;
+                    _cmbGpu.ItemsSource = _gpus;
+                    if (_selectedGpu != null) _cmbGpu.SelectedItem = _selectedGpu;
+                }
+                finally { _suppressGpuComboEvent = false; }
+            }
+
+            UpdateFsrOverrideUi(_fsrOverrideState);
+            UpdateDashboardUi();
+            UpdateSpoofUi();
+            ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width);
+
+            if (reopenAppearanceSheet)
+            {
+                OpenAppearanceSheet();
+            }
+        }
+
         // ==================== Sheet 6: 内置使用文档 ====================
         private void OpenDocsSheet(int initialTab)
         {
@@ -2011,8 +3006,8 @@ namespace NovaFSR
             var bodyBox = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                Background = TitaniumPalette.Freeze(Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF)),
-                BorderBrush = TitaniumPalette.Freeze(Color.FromArgb(0x66, 0x9A, 0x9C, 0x98)),
+                Background = TitaniumPalette.DocsPaperBg,
+                BorderBrush = TitaniumPalette.DocsPaperBorder,
                 BorderThickness = new Thickness(1),
                 Child = bodyScroll
             };
@@ -2022,8 +3017,9 @@ namespace NovaFSR
                 for (int i = 0; i < 4; i++)
                 {
                     bool act = (i == idx);
-                    tabBtns[i].Background = act ? (Brush)TitaniumPalette.Hex("#30312F") : TitaniumPalette.KeycapBrush();
-                    tabBtns[i].Foreground = act ? Brushes.White : TitaniumPalette.Ink;
+                    tabBtns[i].Background = act ? (Brush)TitaniumPalette.KeySelectedBg() : TitaniumPalette.KeycapBrush();
+                    tabBtns[i].Foreground = act ? TitaniumPalette.KeySelectedText : TitaniumPalette.Ink;
+                    tabBtns[i].BorderBrush = act ? TitaniumPalette.KeySelectedBorder : TitaniumPalette.KeyBorder;
                 }
                 bodyScroll.Content = BuildDocsTabContent(idx);
                 bodyScroll.ScrollToTop();
@@ -2045,7 +3041,7 @@ namespace NovaFSR
                     Cursor = Cursors.Hand,
                     FontSize = 12.5,
                     FontWeight = FontWeights.SemiBold,
-                    BorderBrush = TitaniumPalette.Hex("#9A9C98"),
+                    BorderBrush = TitaniumPalette.KeyBorder,
                     BorderThickness = new Thickness(1)
                 };
                 var tpl = new ControlTemplate(typeof(Button));
@@ -2081,7 +3077,7 @@ namespace NovaFSR
             if (tabIndex == 0)
             {
                 AddDocHeading(sp, "环境要求");
-                AddDocPara(sp, "需安装 AMD Adrenalin 26.10.1 及以上驱动；压缩包务必完整解压到固定文件夹后再运行，切勿在压缩包预览中直接启动。");
+                AddDocPara(sp, "需安装 AMD Adrenalin 26.10.1 及以上驱动，仅支持 AMD RX 6000 / RX 7000 / RX 9000 系列独立显卡（不支持 RX 5000 / RDNA 1，已自动屏蔽 CPU 核显防双卡错位）。支持完整 / 最小化 / 仅驱动安装（最小化或仅驱动下需开启「驱动级 FSR 4 开关」）。压缩包务必完整解压到固定文件夹后再运行，切勿在压缩包预览中直接启动。");
                 AddDocHeading(sp, "三步使用流程");
                 AddDocPara(sp,
                     "1. 检查主屏读数与驱动版本，建议先在顶部「工具」中禁止 Windows 自动更新驱动。\n" +
@@ -2090,6 +3086,7 @@ namespace NovaFSR
                 AddDocHeading(sp, "实用交互");
                 AddDocPara(sp,
                     "• 点击琥珀屏右下「输出分辨率」可切换 2K / 1080P / 4K 内部渲染预览值。\n" +
+                    "• 点击顶部「外观」可切换四套界面风格（默认钛银 / Hermes Agent / 千禧年 Y2K / Win11 原生透明 Mac 毛玻璃）、9 种强调色、自定义背景壁纸与旋钮表冠阻尼音效。\n" +
                     "• 将游戏文件夹直接拖入窗口任意位置，可自动检测其中的 FidelityFX DLL 签名。\n" +
                     "• v1.5.0 起点击右上角「×」直接退出软件，不再驻留系统托盘。");
             }
@@ -2122,6 +3119,9 @@ namespace NovaFSR
                     "• 1.0× 质量档：实时显示 NATIVE-AA 1.00x");
                 AddDocHeading(sp, "常见维护与急救");
                 AddDocPara(sp,
+                    "• AMD 最小化 / 仅驱动安装：需在「工具」确认「驱动级 FSR 4 开关（FsrOverride）」已开启，否则游戏内不会触发 FSR 4 升级。\n" +
+                    "• Win11 弹窗「此应用的一部分已被阻止 / 无法确认谁发布了 amdxcffx64.dll」：请前往 Windows 安全中心 → 应用和浏览器控制 → 关闭「智能应用控制」（加杀软白名单无效）。\n" +
+                    "• 杀软拦截开机自愈计划任务：可点击「跳过自愈并继续启用」，或将 NovaFSR.exe 加入杀软信任区（火绒/360/电脑管家等）。\n" +
                     "• 首次切 Exact 或 Lite 后建议清理一次 AMD 着色器缓存，进游戏重新预热。\n" +
                     "• 掉驱动频繁可将驱动超时 (TDR) 放宽至 8s。\n" +
                     "• 独显伪装 RX 560 后优先重启电脑生效；若尝试热重载导致黑屏，按 Win+Ctrl+Shift+B 唤醒显卡驱动。\n" +
@@ -2174,7 +3174,8 @@ namespace NovaFSR
             sp.Children.Add(new TextBlock
             {
                 Text = text,
-                FontSize = 13.5,
+                FontFamily = TitaniumFonts.Serif,
+                FontSize = 14,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.Ink,
                 Margin = new Thickness(0, sp.Children.Count == 0 ? 0 : 12, 0, 4)
@@ -2186,8 +3187,9 @@ namespace NovaFSR
             sp.Children.Add(new TextBlock
             {
                 Text = text,
+                FontFamily = TitaniumFonts.Serif,
                 FontSize = 12.5,
-                LineHeight = 20,
+                LineHeight = 20.5,
                 Foreground = TitaniumPalette.Muted,
                 TextWrapping = TextWrapping.Wrap
             });
@@ -2223,6 +3225,13 @@ namespace NovaFSR
 
         private void OnModelButtonClicked(Fsr4ModelMode mode)
         {
+            if (!_isPreviewSnapshotMode && _selectedGpu == null)
+            {
+                OpenModelUnavailableSheet(GetShortModelLabel(mode),
+                    string.IsNullOrWhiteSpace(_exactUnavailableReason) ? "未检测到可用的 AMD 独立显卡。" : _exactUnavailableReason,
+                    false);
+                return;
+            }
             if (!_isPreviewSnapshotMode && _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Corrupted)
             {
                 OpenRepairCorruptedSheet();
@@ -2285,7 +3294,17 @@ namespace NovaFSR
 
             if (_selectedGpu == null)
             {
-                var _ = RefreshAllAsync();
+                var stNull = DriverEngine.LoadState();
+                bool pendingNull = stNull != null && stNull.PendingRecovery;
+                bool bootNull = DriverEngine.IsBootRecoveryTaskArmed();
+                if (_filteredIgpuNeedsRestore)
+                    OpenRestoreConfirmSheet(false);
+                else if (pendingNull || bootNull)
+                    OpenRestoreConfirmSheet(true);
+                else
+                {
+                    var _ = RefreshAllAsync();
+                }
                 return;
             }
 
@@ -2325,11 +3344,18 @@ namespace NovaFSR
             bool isGCorrupted = cur.Scan != null && cur.Scan.State == PatchScanState.Corrupted;
             bool hasBk = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(cur));
             string repairPath = isGCorrupted ? await Task.Run(() => DriverEngine.FindRepairableBackupFor(cur)) : "";
+            FsrOverrideState fsrOvr = await Task.Run(() =>
+            {
+                string umdDummy;
+                return DriverEngine.GetGpuFsrOverrideState(cur, out umdDummy);
+            });
             if (!ReferenceEquals(_selectedGpu, cur)) return;
             _hasRecoverableBackup = hasBk;
             _repairableBackupPath = repairPath ?? "";
             _hasRepairableBackup = !string.IsNullOrEmpty(_repairableBackupPath);
             _spoofStatus = spoofSt;
+            _fsrOverrideState = fsrOvr;
+            UpdateFsrOverrideUi(_fsrOverrideState);
             UpdateDashboardUi();
             UpdateSpoofUi();
         }
@@ -2394,12 +3420,12 @@ namespace NovaFSR
             if (_powerLed == null) return;
             if (lit)
             {
-                _powerLed.Background = TitaniumPalette.Hex("#FFD690");
+                _powerLed.Background = TitaniumPalette.LedOnBg;
                 _powerLed.BorderBrush = TitaniumPalette.PopOrange;
                 _powerLed.BorderThickness = new Thickness(1.8);
                 _powerLed.Effect = new DropShadowEffect
                 {
-                    Color = Color.FromRgb(0xF5, 0x6C, 0x28),
+                    Color = TitaniumPalette.LedOnGlowColor,
                     Opacity = 0.95,
                     ShadowDepth = 0,
                     BlurRadius = 11
@@ -2407,8 +3433,8 @@ namespace NovaFSR
             }
             else
             {
-                _powerLed.Background = TitaniumPalette.Hex("#767971");
-                _powerLed.BorderBrush = TitaniumPalette.Hex("#353632");
+                _powerLed.Background = TitaniumPalette.LedOffBg;
+                _powerLed.BorderBrush = TitaniumPalette.LedOffBorder;
                 _powerLed.BorderThickness = new Thickness(1);
                 _powerLed.Effect = null;
             }
@@ -2466,22 +3492,56 @@ namespace NovaFSR
                     _txtModelDividerVer.Text = "FSR 4.1.2";
                     _txtModelDividerVer.Foreground = TitaniumPalette.LabelGray;
                 }
+                string noGpuMsg = _filteredIgpuCount > 0
+                    ? "未检测到 AMD 独显（核显已自动屏蔽）"
+                    : "未检测到 AMD 独立显卡";
                 _exactAvailable = false;
-                _exactUnavailableReason = "未检测到 AMD 显卡";
+                _exactUnavailableReason = noGpuMsg;
                 _exactMissingPak = false;
                 _liteAvailable = false;
-                _liteUnavailableReason = "未检测到 AMD 显卡";
-                _knobUnavailableReason = "未检测到 AMD 显卡";
-                _lcdStateDot.Fill = TitaniumPalette.LcdRed;
-                _lcdStateText.Text = "未检测到 AMD 显卡";
+                _liteUnavailableReason = noGpuMsg;
+                _knobUnavailableReason = noGpuMsg;
+                UpdateModelButtonsVisual(_settings.GetEffectiveModelMode(), false, false, false);
+                _btnModelDefault.IsEnabled = true;
+                _btnModelExact.IsEnabled = true;
+                _btnModelLite.IsEnabled = true;
+                _btnModelDefault.ToolTip = noGpuMsg;
+                _btnModelExact.ToolTip = noGpuMsg;
+                _btnModelLite.ToolTip = noGpuMsg;
+
+                bool pendingNoGpu = state != null && state.PendingRecovery;
                 _lcdDriverText.Text = "DRV --";
-                _lcdDeviceName.Text = "点击右侧重试检测";
-                _lcdDeviceName.ToolTip = "未找到可用的 AMD Radeon 显卡设备";
                 _lcdSpoofTag.Visibility = Visibility.Collapsed;
                 _lcdGpuCycleBtn.Visibility = Visibility.Collapsed;
                 _knob.SetStateFlags(false, false, true);
-                SetPowerLed(false);
-                _txtPowerLabel.Text = "重新检测显卡";
+
+                if (_filteredIgpuNeedsRestore)
+                {
+                    _lcdStateDot.Fill = TitaniumPalette.PopOrange;
+                    _lcdStateText.Text = "检测到旧版核显补丁残留 · 可一键恢复";
+                    _lcdDeviceName.Text = "点击右下角恢复原版驱动";
+                    _lcdDeviceName.ToolTip = "检测到已屏蔽的 AMD 核显存在旧版本遗留补丁状态，点击主按钮可一键恢复官方原版驱动";
+                    SetPowerLed(true);
+                    _txtPowerLabel.Text = "恢复原版驱动";
+                }
+                else if (pendingNoGpu || bootTaskArmed)
+                {
+                    _lcdStateDot.Fill = TitaniumPalette.LcdAmber;
+                    _lcdStateText.Text = noGpuMsg;
+                    _lcdDeviceName.Text = "点击右下角清理保护状态";
+                    _lcdDeviceName.ToolTip = noGpuMsg;
+                    SetPowerLed(false);
+                    _txtPowerLabel.Text = "清理保护状态";
+                }
+                else
+                {
+                    _lcdStateDot.Fill = TitaniumPalette.LcdRed;
+                    _lcdStateText.Text = noGpuMsg;
+                    _lcdDeviceName.Text = "点击右侧重试检测";
+                    _lcdDeviceName.ToolTip = noGpuMsg;
+                    SetPowerLed(false);
+                    _txtPowerLabel.Text = "重新检测显卡";
+                }
                 _btnPower.IsEnabled = !_isBusy;
                 return;
             }
@@ -2763,6 +3823,7 @@ namespace NovaFSR
             else if (overlayKind == "risk") OpenRiskSheet(false);
             else if (overlayKind == "tools") OpenToolsSheet();
             else if (overlayKind == "logs") OpenLogsSheet();
+            else if (overlayKind == "appearance") OpenAppearanceSheet();
             else if (overlayKind == "docs") OpenDocsSheet(1);
             else if (overlayKind == "corrupted") OpenRepairCorruptedSheet();
             else if (overlayKind == "unavailable") OpenModelUnavailableSheet("Exact", "未检测到 cyboman_exact.pak 差量包\n（程序目录与 C:\\ProgramData\\NovaFSR 缓存均缺失）。\n\n点击下方按钮可在线补全（需网络能连通 GitHub）；若无法访问，请直接解压最新完整版压缩包覆盖安装。", true);
@@ -2862,8 +3923,19 @@ namespace NovaFSR
                 var wu = await Task.Run(() => DriverEngine.CheckDriverAutoUpdateStatus());
                 int tdr = await Task.Run(() => DriverEngine.GetTdrDelaySeconds());
                 bool wmEnabled = await Task.Run(() => DriverEngine.IsFsr4WatermarkEnabled());
+                SmartAppControlState sacSt = await Task.Run(() => DriverEngine.GetSmartAppControlState());
+
+                int igpuCnt = 0;
+                bool igpuNeedsRestore = false;
+                if (gpus.Count == 0)
+                {
+                    await Task.Run(() => DriverEngine.InspectFilteredIntegratedGpus(out igpuCnt, out igpuNeedsRestore));
+                }
+                _filteredIgpuCount = igpuCnt;
+                _filteredIgpuNeedsRestore = igpuNeedsRestore;
 
                 _gpus = gpus;
+                _sacState = sacSt;
                 _suppressGpuComboEvent = true;
                 try
                 {
@@ -2888,12 +3960,21 @@ namespace NovaFSR
                 _repairableBackupPath = isSelCorrupted ? await Task.Run(() => DriverEngine.FindRepairableBackupFor(_selectedGpu)) : "";
                 _hasRepairableBackup = !string.IsNullOrEmpty(_repairableBackupPath);
                 _spoofStatus = _selectedGpu != null ? await Task.Run(() => GpuSpoofEngine.InspectGpu(_selectedGpu)) : null;
+                _fsrOverrideState = _selectedGpu != null
+                    ? await Task.Run(() =>
+                    {
+                        string umdDummy;
+                        return DriverEngine.GetGpuFsrOverrideState(_selectedGpu, out umdDummy);
+                    })
+                    : FsrOverrideState.Unknown;
 
                 if (_txtWuStatus != null)
                 {
-                    _txtWuStatus.Text = wu.WuDriverUpdatesBlocked
+                    _cachedWuBlocked = wu.WuDriverUpdatesBlocked;
+                    _cachedWuText = wu.WuDriverUpdatesBlocked
                         ? "Win 驱动自动更新：已拦截"
                         : "Win 驱动自动更新：未拦截";
+                    _txtWuStatus.Text = _cachedWuText;
                     _btnToggleWu.Content = wu.WuDriverUpdatesBlocked ? "恢复默认" : "禁止更新";
                     _btnToggleWu.Tag = wu.WuDriverUpdatesBlocked;
                 }
@@ -2901,15 +3982,21 @@ namespace NovaFSR
                 if (_txtTdrStatus != null)
                 {
                     bool tdrExtended = tdr >= 8;
-                    _txtTdrStatus.Text = string.Format("驱动超时：{0}s", tdr);
+                    _cachedTdrExtended = tdrExtended;
+                    _cachedTdrSeconds = tdr;
+                    _cachedTdrText = string.Format("驱动超时：{0}s", tdr);
+                    _txtTdrStatus.Text = _cachedTdrText;
                     _btnToggleTdr.Content = tdrExtended ? "恢复默认" : "放宽至 8s";
                     _btnToggleTdr.Tag = tdrExtended;
                 }
 
                 UpdateWatermarkUi(wmEnabled);
+                UpdateFsrOverrideUi(_fsrOverrideState);
                 UpdateDashboardUi();
                 UpdateSpoofUi();
-                Log(string.Format("环境刷新完成：检测到 {0} 张 AMD 显卡。", _gpus.Count));
+                if (_sacState == SmartAppControlState.On)
+                    Log("警告：检测到 Windows 11「智能应用控制」已开启，将阻止游戏加载修补后的 amdxcffx64.dll，请在 Windows 安全中心关闭。");
+                Log(string.Format("环境刷新完成：检测到 {0} 张 AMD 独立显卡（核显已自动屏蔽）。", _gpus.Count));
                 if (_selectedGpu != null)
                 {
                     var sg = _selectedGpu;
@@ -3046,7 +4133,7 @@ namespace NovaFSR
             }
         }
 
-        private async Task ExecuteApplyAsync()
+        private async Task ExecuteApplyAsync(bool autoEnableFsrOverride = false)
         {
             if (_selectedGpu == null) return;
             SetBusy(true);
@@ -3059,9 +4146,36 @@ namespace NovaFSR
                 Fsr4ModelMode modelMode = _settings.GetEffectiveModelMode();
                 var gpu = _selectedGpu;
 
+                if (autoEnableFsrOverride)
+                {
+                    var ovrRes = await Task.Run(() => DriverEngine.SetGpuFsrOverrideEnabled(gpu, true));
+                    Log(ovrRes.Message);
+                    string umdDummy;
+                    _fsrOverrideState = DriverEngine.GetGpuFsrOverrideState(gpu, out umdDummy);
+                    UpdateFsrOverrideUi(_fsrOverrideState);
+                }
+
                 Log(string.Format("正在备份原版驱动并应用 {0} · {1:0.0}×（防闪退={2}，自愈={3}）...",
                     GetShortModelLabel(modelMode), qualityRatio, enableCrashFix, enableBoot));
                 var res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, enableBoot, enableCrashFix, modelMode == Fsr4ModelMode.Lite, modelMode, enableQualityNativeAa, qualityRatio));
+                if (!res.Success && res.IsBootTaskBlocked)
+                {
+                    Log("开机自愈计划任务注册被拦截：" + res.Message);
+                    var skipAsk = MessageBox.Show(this,
+                        res.Message + "\n\n常见原因：安全软件（火绒 / 360 / 电脑管家等）拦截了创建开机计划任务。\n\n是否「跳过开机自愈并继续启用」补丁？（跳过后仍完整保留原版备份，游玩结束后手动点击「恢复原版驱动」即可。）",
+                        "开机自愈被拦截 · NovaFSR",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Warning);
+                    if (skipAsk != MessageBoxResult.Yes)
+                        return;
+
+                    _settings.EnableBootSelfHeal = false;
+                    DriverEngine.SaveSettings(_settings);
+                    UpdateGuardBadgeCount();
+                    Log("用户选择跳过开机自愈并继续启用补丁...");
+                    res = await Task.Run(() => DriverEngine.ApplyPatch(gpu, false, enableCrashFix, modelMode == Fsr4ModelMode.Lite, modelMode, enableQualityNativeAa, qualityRatio));
+                }
+
                 if (!res.Success)
                 {
                     ShowOperationError("启用失败", res);
@@ -3090,8 +4204,9 @@ namespace NovaFSR
             SetBusy(true);
             try
             {
+                var targetGpu = _selectedGpu;
                 Log("正在恢复官方原版驱动与原始系统权限...");
-                var res = await Task.Run(() => DriverEngine.RestoreOriginal(false, 3));
+                var res = await Task.Run(() => DriverEngine.RestoreOriginal(false, 3, targetGpu));
                 if (!res.Success)
                 {
                     if (_selectedGpu != null && res.Message != null && res.Message.Contains("原版备份文件"))
@@ -3266,15 +4381,20 @@ namespace NovaFSR
                 res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
             int tdr = DriverEngine.GetTdrDelaySeconds();
             bool nowExt = tdr >= 8;
-            _txtTdrStatus.Text = string.Format("驱动超时：{0}s", tdr);
+            _cachedTdrExtended = nowExt;
+            _cachedTdrSeconds = tdr;
+            _cachedTdrText = string.Format("驱动超时：{0}s", tdr);
+            _txtTdrStatus.Text = _cachedTdrText;
             _btnToggleTdr.Content = nowExt ? "恢复默认" : "放宽至 8s";
             _btnToggleTdr.Tag = nowExt;
         }
 
         private void UpdateWatermarkUi(bool enabled)
         {
+            _cachedWatermarkEnabled = enabled;
+            _cachedWatermarkText = enabled ? "超分模型水印：已开启" : "超分模型水印：已关闭";
             if (_txtWatermarkStatus == null || _btnToggleWatermark == null) return;
-            _txtWatermarkStatus.Text = enabled ? "超分模型水印：已开启" : "超分模型水印：已关闭";
+            _txtWatermarkStatus.Text = _cachedWatermarkText;
             _btnToggleWatermark.Content = enabled ? "关闭水印" : "开启水印";
             _btnToggleWatermark.Tag = enabled;
         }
@@ -3295,6 +4415,67 @@ namespace NovaFSR
             finally { SetBusy(false); }
         }
 
+        private void UpdateFsrOverrideUi(FsrOverrideState st)
+        {
+            if (_txtFsrOverrideStatus == null || _btnToggleFsrOverride == null) return;
+            bool gpuUsable = _selectedGpu != null && !_selectedGpu.IsLikelyIntegrated && st != FsrOverrideState.Unknown;
+            if (_selectedGpu == null)
+            {
+                _txtFsrOverrideStatus.Text = "驱动级 FSR 4 开关：未检测到显卡";
+                _btnToggleFsrOverride.Content = "不可用";
+                _btnToggleFsrOverride.IsEnabled = false;
+                _btnToggleFsrOverride.Tag = false;
+                return;
+            }
+            if (_selectedGpu.IsLikelyIntegrated)
+            {
+                _txtFsrOverrideStatus.Text = "驱动级 FSR 4 开关：核显不适用";
+                _btnToggleFsrOverride.Content = "不可用";
+                _btnToggleFsrOverride.IsEnabled = false;
+                _btnToggleFsrOverride.Tag = false;
+                return;
+            }
+            if (!gpuUsable)
+            {
+                _txtFsrOverrideStatus.Text = "驱动级 FSR 4 开关：状态未知";
+                _btnToggleFsrOverride.Content = "不可用";
+                _btnToggleFsrOverride.IsEnabled = false;
+                _btnToggleFsrOverride.Tag = false;
+                return;
+            }
+
+            bool enabled = (st == FsrOverrideState.Enabled);
+            _txtFsrOverrideStatus.Text = enabled
+                ? "驱动级 FSR 4 开关：已开启"
+                : "驱动级 FSR 4 开关：未开启（最小化安装可能不生效）";
+            _btnToggleFsrOverride.Content = enabled ? "关闭开关" : "开启开关";
+            _btnToggleFsrOverride.Tag = enabled;
+            _btnToggleFsrOverride.IsEnabled = !_isBusy;
+        }
+
+        private async Task ToggleFsrOverrideAsync()
+        {
+            if (_selectedGpu == null || _selectedGpu.IsLikelyIntegrated) return;
+            bool currentlyEnabled = _btnToggleFsrOverride.Tag is bool && (bool)_btnToggleFsrOverride.Tag;
+            var gpu = _selectedGpu;
+            SetBusy(true);
+            try
+            {
+                var res = await Task.Run(() => DriverEngine.SetGpuFsrOverrideEnabled(gpu, !currentlyEnabled));
+                Log(res.Message);
+                FsrOverrideState actual = await Task.Run(() =>
+                {
+                    string umdDummy;
+                    return DriverEngine.GetGpuFsrOverrideState(gpu, out umdDummy);
+                });
+                _fsrOverrideState = actual;
+                UpdateFsrOverrideUi(actual);
+                MessageBox.Show(this, res.Message, "驱动级 FSR 4 开关", MessageBoxButton.OK,
+                    res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+            finally { SetBusy(false); }
+        }
+
         private void ToggleWuDriverUpdate()
         {
             bool blocked = _btnToggleWu.Tag is bool && (bool)_btnToggleWu.Tag;
@@ -3303,7 +4484,9 @@ namespace NovaFSR
             MessageBox.Show(this, res.Message, "驱动更新防护", MessageBoxButton.OK,
                 res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
             var wu = DriverEngine.CheckDriverAutoUpdateStatus();
-            _txtWuStatus.Text = wu.WuDriverUpdatesBlocked ? "Win 驱动自动更新：已拦截" : "Win 驱动自动更新：未拦截";
+            _cachedWuBlocked = wu.WuDriverUpdatesBlocked;
+            _cachedWuText = wu.WuDriverUpdatesBlocked ? "Win 驱动自动更新：已拦截" : "Win 驱动自动更新：未拦截";
+            _txtWuStatus.Text = _cachedWuText;
             _btnToggleWu.Content = wu.WuDriverUpdatesBlocked ? "恢复默认" : "禁止更新";
             _btnToggleWu.Tag = wu.WuDriverUpdatesBlocked;
         }
@@ -3325,6 +4508,8 @@ namespace NovaFSR
                 Foreground = TitaniumPalette.Ink,
                 FontFamily = FontFamily
             };
+            TextOptions.SetTextFormattingMode(dlg, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(dlg, TextRenderingMode.ClearType);
             dlg.KeyDown += (s, e) => { if (e.Key == Key.Escape) dlg.Close(); };
             dlg.MouseLeftButtonDown += (s, e) =>
             {
@@ -3342,11 +4527,11 @@ namespace NovaFSR
             {
                 Margin = new Thickness(20, 14, 20, 26),
                 CornerRadius = new CornerRadius(16),
-                BorderBrush = TitaniumPalette.Hex("#9A9C98"),
+                BorderBrush = TitaniumPalette.SheetBorder,
                 BorderThickness = new Thickness(1),
-                Background = TitaniumPalette.Grad("#F0F0EC", "#D6D7D3", 0, 0, 0.7, 1),
+                Background = TitaniumPalette.SheetBgBrush(),
                 Padding = new Thickness(24, 20, 24, 22),
-                Effect = new DropShadowEffect { Color = Colors.Black, Opacity = 0.25, BlurRadius = 22, ShadowDepth = 8, Direction = 270 },
+                Effect = new DropShadowEffect { Color = Colors.Black, Opacity = TitaniumPalette.IsDarkTheme ? 0.55 : 0.25, BlurRadius = 22, ShadowDepth = 8, Direction = 270 },
                 Child = inner
             };
         }
@@ -3356,7 +4541,7 @@ namespace NovaFSR
             string chosen = "later";
             var dlg = CreateTitaniumModalWindow(title, 500);
             var root = new StackPanel();
-            root.Children.Add(new TextBlock { Text = resultMessage, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = TitaniumPalette.Ink, TextWrapping = TextWrapping.Wrap });
+            root.Children.Add(new TextBlock { Text = resultMessage, FontFamily = TitaniumFonts.Serif, FontSize = 15.5, FontWeight = FontWeights.SemiBold, Foreground = TitaniumPalette.Ink, TextWrapping = TextWrapping.Wrap });
             root.Children.Add(new TextBlock
             {
                 Text = "推荐重启电脑生效（最稳定）。热重载可能黑屏 10~30 秒，如无反应可按 Win+Ctrl+Shift+B 唤醒。",
@@ -3419,6 +4604,7 @@ namespace NovaFSR
             root.Children.Add(new TextBlock
             {
                 Text = string.Format("检测到旧版本：v{0} → v{1}", olderInstall.Version, DriverEngine.AppVersion),
+                FontFamily = TitaniumFonts.Serif,
                 FontSize = 16.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.Ink
@@ -3494,7 +4680,7 @@ namespace NovaFSR
                     else
                     {
                         _btnVersionChip.Content = "v" + DriverEngine.AppVersion;
-                        _btnVersionChip.Foreground = TitaniumPalette.Hex("#555653");
+                        _btnVersionChip.Foreground = TitaniumPalette.ChipText;
                     }
                 }
 
@@ -3566,8 +4752,8 @@ namespace NovaFSR
 
             var box = new Border
             {
-                Background = TitaniumPalette.Hex("#EFEFE9"),
-                BorderBrush = TitaniumPalette.Hex("#BDBFB9"),
+                Background = TitaniumPalette.CardBg,
+                BorderBrush = TitaniumPalette.CardBorder,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(11, 9, 11, 9),
@@ -3626,6 +4812,7 @@ namespace NovaFSR
             root.Children.Add(new TextBlock
             {
                 Text = string.Format("NovaFSR v{0} → v{1}", DriverEngine.AppVersion, info.LatestVersion),
+                FontFamily = TitaniumFonts.Serif,
                 FontSize = 17,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.Ink
@@ -3649,9 +4836,9 @@ namespace NovaFSR
                 Height = 140,
                 TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Background = TitaniumPalette.Hex("#F8F8F5"),
+                Background = TitaniumPalette.InputBg,
                 Foreground = TitaniumPalette.Ink,
-                BorderBrush = TitaniumPalette.Hex("#A5A7A2"),
+                BorderBrush = TitaniumPalette.InputBorder,
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 8, 10, 8),
                 FontSize = 12
@@ -3755,20 +4942,22 @@ namespace NovaFSR
             var reports = await Task.Run(() => DriverEngine.ScanGameDirectoryForFsr(dir));
             if (reports.Count == 0)
             {
-                _txtDiagHint.Text = "未发现独立 FidelityFX DLL。";
+                _cachedDiagHint = "未发现独立 FidelityFX DLL。";
+                _txtDiagHint.Text = _cachedDiagHint;
                 Log("扫描完成：未找到 FidelityFX 组件。");
                 return;
             }
 
-            _txtDiagHint.Text = string.Format("共发现 {0} 个 FidelityFX 组件：", reports.Count);
+            _cachedDiagHint = string.Format("共发现 {0} 个 FidelityFX 组件：", reports.Count);
+            _txtDiagHint.Text = _cachedDiagHint;
             foreach (var r in reports)
             {
                 var b = new Border
                 {
                     Background = r.IsVendorSignedCandidate
-                        ? TitaniumPalette.Freeze(Color.FromArgb(0x28, 0xF5, 0x5B, 0x19))
-                        : TitaniumPalette.Hex("#F6F6F2"),
-                    BorderBrush = TitaniumPalette.Hex("#B6B8B2"),
+                        ? TitaniumPalette.WarnCardBg
+                        : TitaniumPalette.CardBg,
+                    BorderBrush = r.IsVendorSignedCandidate ? TitaniumPalette.WarnCardBorder : TitaniumPalette.CardBorder,
                     BorderThickness = new Thickness(1),
                     CornerRadius = new CornerRadius(6),
                     Padding = new Thickness(9, 6, 9, 6),
@@ -3815,6 +5004,7 @@ namespace NovaFSR
                 if (_btnPower != null) _btnPower.IsEnabled = false;
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = false;
                 if (_btnToggleWatermark != null) _btnToggleWatermark.IsEnabled = false;
+                if (_btnToggleFsrOverride != null) _btnToggleFsrOverride.IsEnabled = false;
                 if (_btnSpoofApply != null) _btnSpoofApply.IsEnabled = false;
                 if (_btnSpoofRestore != null) _btnSpoofRestore.IsEnabled = false;
             }
@@ -3823,6 +5013,7 @@ namespace NovaFSR
                 if (_btnCleanCache != null) _btnCleanCache.IsEnabled = true;
                 if (_btnToggleWatermark != null) _btnToggleWatermark.IsEnabled = true;
                 if (_selectedGpu != null || _gpus.Count == 0) UpdateDashboardUi();
+                UpdateFsrOverrideUi(_fsrOverrideState);
                 UpdateSpoofUi();
             }
             Cursor = active ? Cursors.Wait : Cursors.Arrow;

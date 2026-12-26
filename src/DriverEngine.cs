@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Management;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -28,6 +30,22 @@ namespace NovaFSR
         Default = 0,
         CybomanExact = 1,
         Lite = 2
+    }
+
+    public enum SmartAppControlState
+    {
+        NotApplicable = -1,
+        Off = 0,
+        On = 1,
+        Evaluation = 2
+    }
+
+    public enum FsrOverrideState
+    {
+        Unknown = 0,
+        Missing = 1,
+        Disabled = 2,
+        Enabled = 3
     }
 
     public class PatternRule
@@ -199,6 +217,11 @@ namespace NovaFSR
         public int AmbientPresetIndex { get; set; }
         public double WallpaperBlurRadius { get; set; }
         public double GlassDarkness { get; set; }
+        public string UiTheme { get; set; }
+        public bool MuteKnobSound { get; set; }
+        public string AccentColorKey { get; set; }
+        public string CustomWallpaperPath { get; set; }
+        public double CustomWallpaperOpacity { get; set; }
 
         public float GetEffectiveQualityRatio()
         {
@@ -242,7 +265,12 @@ namespace NovaFSR
                 WallpaperPath = "",
                 AmbientPresetIndex = 0,
                 WallpaperBlurRadius = 18.0,
-                GlassDarkness = 0.48
+                GlassDarkness = 0.48,
+                UiTheme = "Default",
+                MuteKnobSound = false,
+                AccentColorKey = "Auto",
+                CustomWallpaperPath = "",
+                CustomWallpaperOpacity = 0.45
             };
         }
     }
@@ -260,15 +288,16 @@ namespace NovaFSR
         public bool Success { get; set; }
         public string Message { get; set; }
         public List<LockingProcessInfo> LockingProcesses { get; set; }
+        public bool IsBootTaskBlocked { get; set; }
 
         public static OperationResult Ok(string msg)
         {
             return new OperationResult { Success = true, Message = msg };
         }
 
-        public static OperationResult Fail(string msg, List<LockingProcessInfo> locks = null)
+        public static OperationResult Fail(string msg, List<LockingProcessInfo> locks = null, bool isBootTaskBlocked = false)
         {
-            return new OperationResult { Success = false, Message = msg, LockingProcesses = locks };
+            return new OperationResult { Success = false, Message = msg, LockingProcesses = locks, IsBootTaskBlocked = isBootTaskBlocked };
         }
     }
 
@@ -293,7 +322,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.5.1";
+        public const string AppVersion = "1.5.2";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -678,6 +707,16 @@ namespace NovaFSR
                         if (s.AmbientPresetIndex < 0 || s.AmbientPresetIndex > 3) s.AmbientPresetIndex = 0;
                         if (string.IsNullOrWhiteSpace(s.Fsr4ModelMode))
                             s.SetEffectiveModelMode(s.EnableFsr4LiteModel ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
+                        if (string.IsNullOrWhiteSpace(s.UiTheme))
+                            s.UiTheme = "Default";
+                        if (string.IsNullOrWhiteSpace(s.AccentColorKey))
+                            s.AccentColorKey = "Auto";
+                        if (s.CustomWallpaperPath == null)
+                            s.CustomWallpaperPath = "";
+                        if (raw.IndexOf("CustomWallpaperOpacity", StringComparison.OrdinalIgnoreCase) < 0)
+                            s.CustomWallpaperOpacity = 0.45;
+                        if (s.CustomWallpaperOpacity < 0.15) s.CustomWallpaperOpacity = 0.15;
+                        if (s.CustomWallpaperOpacity > 0.85) s.CustomWallpaperOpacity = 0.85;
                         return s;
                     }
                 }
@@ -722,8 +761,8 @@ namespace NovaFSR
             }
         }
 
-        // ==================== GPU Discovery (PCI Hardware-First, Registry-Name Spoof Safe) ====================
-        public static List<AmdGpuInfo> DiscoverAmdGpus()
+        // ==================== GPU Discovery (PCI Hardware-First, Registry-Name Spoof Safe, iGPU Filtered by Default) ====================
+        public static List<AmdGpuInfo> DiscoverAmdGpus(bool includeIntegrated = false)
         {
             SyncCybomanPakCacheIfAvailable();
             var list = new List<AmdGpuInfo>();
@@ -740,13 +779,17 @@ namespace NovaFSR
                             continue;
 
                         string name = Convert.ToString(obj["Name"]) ?? "AMD Radeon GPU";
-                        string driverVer = Convert.ToString(obj["DriverVersion"]) ?? "未知";
-                        string status = Convert.ToString(obj["Status"]) ?? "Unknown";
-                        string installed = Convert.ToString(obj["InstalledDisplayDrivers"]) ?? "";
-
                         string devId = "DEV_????";
                         var m = Regex.Match(pnp, @"DEV_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
                         if (m.Success) devId = "DEV_" + m.Groups[1].Value.ToUpperInvariant();
+
+                        bool isIntegrated = DetectLikelyIntegrated(devId, name);
+                        if (isIntegrated && !includeIntegrated)
+                            continue;
+
+                        string driverVer = Convert.ToString(obj["DriverVersion"]) ?? "未知";
+                        string status = Convert.ToString(obj["Status"]) ?? "Unknown";
+                        string installed = Convert.ToString(obj["InstalledDisplayDrivers"]) ?? "";
 
                         string dllPath = FindAmdxcffxFromInstalledDrivers(installed);
                         var gpu = new AmdGpuInfo
@@ -757,7 +800,7 @@ namespace NovaFSR
                             DriverVersion = driverVer,
                             FriendlyDriverVersion = friendlyAdrenalinVer,
                             Status = status,
-                            IsLikelyIntegrated = DetectLikelyIntegrated(devId, name),
+                            IsLikelyIntegrated = isIntegrated,
                             AmdxcffxPath = dllPath ?? ""
                         };
 
@@ -905,17 +948,64 @@ namespace NovaFSR
             return s;
         }
 
-        private static bool DetectLikelyIntegrated(string devId, string name)
+        public static bool DetectLikelyIntegrated(string devId, string name)
         {
-            // Heuristic by known AMD APU PCI Device ID prefixes (11xx/13xx/14xx/15xx/16xx/19xx are Ryzen/Phoenix/Raphael/Strix iGPUs)
-            if (devId.StartsWith("DEV_15") || devId.StartsWith("DEV_16") ||
-                devId.StartsWith("DEV_13") || devId.StartsWith("DEV_14") ||
-                devId.StartsWith("DEV_11") || devId.StartsWith("DEV_19"))
+            string dev = (devId ?? "").Trim().ToUpperInvariant();
+            string nm = (name ?? "").Trim();
+
+            // 1. Hardware PCI Device ID rules first (immune to registry name spoofing):
+            //    AMD APU / iGPU families (Ryzen 2000-9000 / Raphael 164E / Granite Ridge 13C0 / Phoenix 15BF / Rembrandt 1681 / Strix 150E / Strix Halo 1586 / legacy 98xx-99xx)
+            if (dev.StartsWith("DEV_11") || dev.StartsWith("DEV_13") ||
+                dev.StartsWith("DEV_14") || dev.StartsWith("DEV_15") ||
+                dev.StartsWith("DEV_16") || dev.StartsWith("DEV_17") ||
+                dev.StartsWith("DEV_19") || dev.StartsWith("DEV_98") ||
+                dev.StartsWith("DEV_99"))
+            {
                 return true;
-            if (name.IndexOf("Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                Regex.IsMatch(name, @"Radeon\s+(610|660|680|740|760|780|880|890)M\b", RegexOptions.IgnoreCase))
+            }
+
+            //    AMD Discrete Radeon GPUs (RX 400-500 / Vega / RX 5000 / RX 6000 / RX 7000 / RX 9000, including laptop RX 6600M / RX 7600S)
+            if (dev.StartsWith("DEV_73") || dev.StartsWith("DEV_74") ||
+                dev.StartsWith("DEV_75") || dev.StartsWith("DEV_66") ||
+                dev.StartsWith("DEV_67") || dev.StartsWith("DEV_68") ||
+                dev.StartsWith("DEV_69") || dev.StartsWith("DEV_6F"))
+            {
+                return false;
+            }
+
+            // 2. Fallback name heuristics for unrecognized future PCI IDs:
+            //    Matches "AMD Radeon(TM) Graphics", "AMD Radeon (TM) Graphics", "AMD Radeon(TM) 610M..890M", "Radeon 8050S/8060S", Vega iGPUs
+            if (Regex.IsMatch(nm, @"\bRadeon\s*(\(TM\))?\s*(PRO\s+)?Graphics\b", RegexOptions.IgnoreCase))
                 return true;
+            if (!Regex.IsMatch(nm, @"\bRX\s+\d{3,4}", RegexOptions.IgnoreCase) &&
+                Regex.IsMatch(nm, @"\bRadeon\s*(\(TM\))?\s*((610|660|680|740|760|780|840|860|880|890)M|80[456]0S|Vega\s+\d{1,2}\s+Graphics)\b", RegexOptions.IgnoreCase))
+            {
+                return true;
+            }
             return false;
+        }
+
+        /// <summary>
+        /// Checks whether any filtered-out AMD integrated GPUs exist on the system, and whether any of them
+        /// still carries a legacy Patched/Corrupted amdxcffx64.dll from older NovaFSR versions.
+        /// </summary>
+        public static bool InspectFilteredIntegratedGpus(out int count, out bool anyNeedsRestore)
+        {
+            count = 0;
+            anyNeedsRestore = false;
+            try
+            {
+                var all = DiscoverAmdGpus(includeIntegrated: true);
+                for (int i = 0; i < all.Count; i++)
+                {
+                    if (!all[i].IsLikelyIntegrated) continue;
+                    count++;
+                    if (HasAnyPatchResidual(all[i].Scan))
+                        anyNeedsRestore = true;
+                }
+            }
+            catch { }
+            return count > 0;
         }
 
         private static string FindAmdxcffxFromInstalledDrivers(string installed)
@@ -3157,13 +3247,223 @@ namespace NovaFSR
             }
         }
 
-        // ==================== Boot Self-Healing Scheduled Task (SYSTEM, AtStartup) ====================
+        // ==================== Boot Self-Healing Scheduled Task (SYSTEM, AtStartup; COM-first + schtasks fallback) ====================
+        private static void ReleaseComSafe(object obj)
+        {
+            if (obj == null) return;
+            try
+            {
+                if (Marshal.IsComObject(obj))
+                    Marshal.FinalReleaseComObject(obj);
+            }
+            catch { }
+        }
+
+        private static Exception UnwrapInvocationException(Exception ex)
+        {
+            Exception cur = ex;
+            while (cur is TargetInvocationException && cur.InnerException != null)
+                cur = cur.InnerException;
+            return cur;
+        }
+
+        private static string UnwrapComExceptionMessage(Exception ex)
+        {
+            Exception inner = UnwrapInvocationException(ex);
+            if (inner == null) return "未知错误";
+            var comEx = inner as COMException;
+            if (comEx != null)
+                return string.Format("{0} (0x{1:X8})", comEx.Message, comEx.ErrorCode);
+            return inner.Message;
+        }
+
+        private static bool IsComFileNotFound(Exception ex)
+        {
+            Exception inner = UnwrapInvocationException(ex);
+            if (inner is FileNotFoundException || inner is DirectoryNotFoundException)
+                return true;
+            var comEx = inner as COMException;
+            if (comEx != null)
+            {
+                int hr = comEx.ErrorCode;
+                if (hr == unchecked((int)0x80070002) || hr == unchecked((int)0x80070003))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool TryQueryBootTaskViaCom(out bool exists)
+        {
+            exists = false;
+            object svc = null;
+            object folder = null;
+            object task = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Schedule.Service");
+                if (t == null) return false;
+                svc = Activator.CreateInstance(t);
+                t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, svc, new object[0]);
+                folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                string shortName = BootTaskName.TrimStart('\\');
+                task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { shortName });
+                exists = (task != null);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (IsComFileNotFound(ex))
+                {
+                    exists = false;
+                    return true;
+                }
+                AppendLog("guard.log", "COM Task Scheduler query failed: " + UnwrapComExceptionMessage(ex));
+                return false;
+            }
+            finally
+            {
+                ReleaseComSafe(task);
+                ReleaseComSafe(folder);
+                ReleaseComSafe(svc);
+            }
+        }
+
+        private static bool TryRegisterBootTaskViaCom(string xml, out string comError)
+        {
+            comError = "";
+            object svc = null;
+            object folder = null;
+            object task = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Schedule.Service");
+                if (t == null)
+                {
+                    comError = "Schedule.Service 不可用";
+                    return false;
+                }
+                svc = Activator.CreateInstance(t);
+                t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, svc, new object[0]);
+                folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                string shortName = BootTaskName.TrimStart('\\');
+                // 6 = TASK_CREATE_OR_UPDATE, 5 = TASK_LOGON_SERVICE_ACCOUNT (S-1-5-18 SYSTEM)
+                task = folder.GetType().InvokeMember(
+                    "RegisterTask",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    folder,
+                    new object[] { shortName, xml, 6, "S-1-5-18", null, 5, null });
+                return task != null;
+            }
+            catch (Exception ex)
+            {
+                comError = UnwrapComExceptionMessage(ex);
+                return false;
+            }
+            finally
+            {
+                ReleaseComSafe(task);
+                ReleaseComSafe(folder);
+                ReleaseComSafe(svc);
+            }
+        }
+
+        private static bool TryDeleteBootTaskViaCom(string taskName)
+        {
+            object svc = null;
+            object folder = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Schedule.Service");
+                if (t == null) return false;
+                svc = Activator.CreateInstance(t);
+                t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, svc, new object[0]);
+                folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                folder.GetType().InvokeMember("DeleteTask", BindingFlags.InvokeMethod, null, folder, new object[] { taskName.TrimStart('\\'), 0 });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (IsComFileNotFound(ex))
+                    return true;
+                AppendLog("guard.log", "COM Task Scheduler delete failed (" + taskName + "): " + UnwrapComExceptionMessage(ex));
+                return false;
+            }
+            finally
+            {
+                ReleaseComSafe(folder);
+                ReleaseComSafe(svc);
+            }
+        }
+
+        public static bool TryReadBootTaskXml(out string xml)
+        {
+            xml = "";
+            object svc = null;
+            object folder = null;
+            object task = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Schedule.Service");
+                if (t != null)
+                {
+                    svc = Activator.CreateInstance(t);
+                    t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, svc, new object[0]);
+                    folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                    task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { BootTaskName.TrimStart('\\') });
+                    if (task != null)
+                    {
+                        object xmlObj = task.GetType().InvokeMember("Xml", BindingFlags.GetProperty, null, task, new object[0]);
+                        xml = Convert.ToString(xmlObj) ?? "";
+                        return !string.IsNullOrWhiteSpace(xml);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (IsComFileNotFound(ex))
+                    return false;
+            }
+            finally
+            {
+                ReleaseComSafe(task);
+                ReleaseComSafe(folder);
+                ReleaseComSafe(svc);
+            }
+
+            try
+            {
+                int code;
+                string stdout, stderr;
+                RunProcess("schtasks.exe", "/Query /TN \"" + BootTaskName + "\" /XML", out code, out stdout, out stderr);
+                if (code == 0 && !string.IsNullOrWhiteSpace(stdout))
+                {
+                    xml = stdout;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public static bool IsBootRecoveryTaskArmed()
         {
-            int code;
-            string stdout, stderr;
-            RunProcess("schtasks.exe", "/Query /TN \"" + BootTaskName + "\"", out code, out stdout, out stderr);
-            return code == 0;
+            bool exists;
+            if (TryQueryBootTaskViaCom(out exists))
+                return exists;
+
+            try
+            {
+                int code;
+                string stdout, stderr;
+                RunProcess("schtasks.exe", "/Query /TN \"" + BootTaskName + "\"", out code, out stdout, out stderr);
+                return code == 0;
+            }
+            catch (Exception ex)
+            {
+                AppendLog("guard.log", "schtasks query failed: " + ex.Message);
+                return false;
+            }
         }
 
         public static bool ArmBootRecoveryTask(out string error)
@@ -3212,17 +3512,32 @@ namespace NovaFSR
                     "  </Actions>\r\n" +
                     "</Task>\r\n";
 
-                File.WriteAllText(tempXml, xml, Encoding.Unicode);
-
-                int code;
-                string stdout, stderr;
-                RunProcess("schtasks.exe", "/Create /TN \"" + BootTaskName + "\" /XML \"" + tempXml + "\" /F", out code, out stdout, out stderr);
-                if (code != 0)
+                string comErr;
+                if (TryRegisterBootTaskViaCom(xml, out comErr))
                 {
-                    error = "注册开机自愈计划任务失败: " + (string.IsNullOrWhiteSpace(stderr) ? stdout : stderr).Trim();
-                    return false;
+                    AppendLog("guard.log", "Boot recovery task armed via Task Scheduler COM.");
+                    return true;
                 }
-                return true;
+                AppendLog("guard.log", "COM Task Scheduler register failed, falling back to schtasks.exe: " + comErr);
+
+                string fallbackErr = "";
+                try
+                {
+                    File.WriteAllText(tempXml, xml, Encoding.Unicode);
+                    int code;
+                    string stdout, stderr;
+                    RunProcess("schtasks.exe", "/Create /TN \"" + BootTaskName + "\" /XML \"" + tempXml + "\" /F", out code, out stdout, out stderr);
+                    if (code == 0)
+                        return true;
+                    fallbackErr = (string.IsNullOrWhiteSpace(stderr) ? stdout : stderr).Trim();
+                }
+                catch (Exception fex)
+                {
+                    fallbackErr = fex.Message;
+                }
+
+                error = "注册开机自愈计划任务被拒绝（COM: " + comErr + " / schtasks: " + fallbackErr + "），可能被安全软件拦截。";
+                return false;
             }
             catch (Exception ex)
             {
@@ -3235,14 +3550,25 @@ namespace NovaFSR
             }
         }
 
-        public static void DisarmBootRecoveryTask()
+        private static void DisarmSingleBootTask(string taskName)
         {
+            if (TryDeleteBootTaskViaCom(taskName))
+                return;
             try
             {
                 int code;
                 string stdout, stderr;
-                RunProcess("schtasks.exe", "/Delete /TN \"" + BootTaskName + "\" /F", out code, out stdout, out stderr);
-                RunProcess("schtasks.exe", "/Delete /TN \"\\FSR4Guard_BootSelfHeal\" /F", out code, out stdout, out stderr);
+                RunProcess("schtasks.exe", "/Delete /TN \"" + taskName + "\" /F", out code, out stdout, out stderr);
+            }
+            catch { }
+        }
+
+        public static void DisarmBootRecoveryTask()
+        {
+            try
+            {
+                DisarmSingleBootTask(BootTaskName);
+                DisarmSingleBootTask(@"\FSR4Guard_BootSelfHeal");
             }
             catch { }
         }
@@ -3492,6 +3818,9 @@ namespace NovaFSR
             if (!NativeWin32.IsAdministrator())
                 return OperationResult.Fail("需要管理员权限才能操作 DriverStore 驱动文件。");
 
+            if (gpu.IsLikelyIntegrated)
+                return OperationResult.Fail("已自动屏蔽 AMD 核显：不支持在核显上启用 NovaFSR 驱动补丁，请选择 AMD 独立显卡。");
+
             Fsr4ModelMode effectiveMode = modelModeOverride.HasValue
                 ? modelModeOverride.Value
                 : (enableFsr4LiteModel ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
@@ -3528,6 +3857,8 @@ namespace NovaFSR
                 return OperationResult.Fail("检测到当前 amdxcffx64.dll 文件不完整或已损坏，已阻止写入补丁与覆盖备份。\n\n请先点击「一键修复损坏驱动」或覆盖安装官方 AMD 驱动。\n详情：" + scan.Message);
             if (scan.State != PatchScanState.OriginalPatchable)
                 return OperationResult.Fail("无法应用补丁：" + scan.Message);
+            if (HasAnyPatchResidual(scan))
+                return OperationResult.Fail("检测到当前 amdxcffx64.dll 含有局部补丁残留（如 .fsr4 节区或子补丁），为防止污染原版备份已阻止写入，请先恢复或覆盖安装官方原版驱动。");
 
             // 3. Anti-pollution gate: refuse missing FileVersion or unsigned DLL when a signed original backup exists
             string rawFileVer = "";
@@ -3646,7 +3977,7 @@ namespace NovaFSR
             {
                 string taskErr;
                 if (!ArmBootRecoveryTask(out taskErr))
-                    return OperationResult.Fail(taskErr);
+                    return OperationResult.Fail(taskErr, null, true);
                 state.BootTaskArmed = true;
             }
             SaveState(state);
@@ -3741,12 +4072,17 @@ namespace NovaFSR
                 return !string.IsNullOrEmpty(FindMatchingSignedOriginalBackup(gpu.AmdxcffxPath));
 
             var state = LoadState();
-            if (state != null && !string.IsNullOrWhiteSpace(state.TargetPath))
+            if (state != null && !string.IsNullOrWhiteSpace(state.TargetPath) &&
+                string.Equals(Path.GetFullPath(state.TargetPath), Path.GetFullPath(gpu.AmdxcffxPath), StringComparison.OrdinalIgnoreCase))
             {
                 string bp = ResolveBackupPath(state.BackupRelPath);
                 string integrityErr;
-                if (!string.IsNullOrEmpty(bp) && File.Exists(bp) && ValidatePe64FileIntegrity(bp, out integrityErr))
+                if (!string.IsNullOrEmpty(bp) && File.Exists(bp) &&
+                    ValidatePe64FileIntegrity(bp, out integrityErr) &&
+                    NativeWin32.VerifyFileSignature(bp).IsValid)
+                {
                     return true;
+                }
             }
             return !string.IsNullOrEmpty(FindMatchingSignedOriginalBackup(gpu.AmdxcffxPath));
         }
@@ -3762,12 +4098,10 @@ namespace NovaFSR
         {
             try
             {
-                int code;
-                string stdout, stderr;
-                RunProcess("schtasks.exe", "/Query /TN \"" + BootTaskName + "\" /XML", out code, out stdout, out stderr);
-                if (code == 0 && !string.IsNullOrWhiteSpace(stdout))
+                string xml;
+                if (TryReadBootTaskXml(out xml) && !string.IsNullOrWhiteSpace(xml))
                 {
-                    var m = Regex.Match(stdout, @"<Command>\s*([^<]+?)\s*</Command>", RegexOptions.IgnoreCase);
+                    var m = Regex.Match(xml, @"<Command>\s*([^<]+?)\s*</Command>", RegexOptions.IgnoreCase);
                     if (m.Success)
                     {
                         string exe = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value.Trim()).Trim('"');
@@ -4184,7 +4518,7 @@ namespace NovaFSR
             return ExecuteFallbackRestoreWithBackup(logName, targetPath, backupFull, maxRetrySeconds, sourceLabel, out unusedCleaned);
         }
 
-        private static OperationResult ExecuteFallbackRestoreWithBackup(string logName, string targetPath, string backupFull, int maxRetrySeconds, string sourceLabel, out int cleanedBackups)
+        private static OperationResult ExecuteFallbackRestoreWithBackup(string logName, string targetPath, string backupFull, int maxRetrySeconds, string sourceLabel, out int cleanedBackups, List<AmdGpuInfo> activeGpus = null)
         {
             cleanedBackups = 0;
             string bErr;
@@ -4241,6 +4575,22 @@ namespace NovaFSR
                     st.TargetPath = targetPath;
                     try
                     {
+                        var gpusNow = activeGpus ?? DiscoverAmdGpus();
+                        string fullTarget = Path.GetFullPath(targetPath);
+                        for (int i = 0; i < gpusNow.Count; i++)
+                        {
+                            var ag = gpusNow[i];
+                            if (!string.IsNullOrWhiteSpace(ag.AmdxcffxPath) &&
+                                string.Equals(Path.GetFullPath(ag.AmdxcffxPath), fullTarget, StringComparison.OrdinalIgnoreCase))
+                            {
+                                st.PnpDeviceId = ag.PnpDeviceId;
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+                    try
+                    {
                         string fv = FileVersionInfo.GetVersionInfo(targetPath).FileVersion ?? "";
                         if (!IsMissingVersionString(fv)) st.FileVersion = fv;
                     }
@@ -4262,17 +4612,110 @@ namespace NovaFSR
             return OperationResult.Ok(msg);
         }
 
-        private static OperationResult TryRestoreFromDiscoveredBackup(string logName, List<AmdGpuInfo> activeGpus, int maxRetrySeconds)
+        public static bool HasAnyPatchResidual(PatchScanResult sc)
+        {
+            if (sc == null) return false;
+            if (sc.State == PatchScanState.Patched || sc.State == PatchScanState.Corrupted)
+                return true;
+            if (sc.CrashFix != null && sc.CrashFix.AlreadyPatched)
+                return true;
+            if (sc.LiteModel != null && sc.LiteModel.AlreadyPatched)
+                return true;
+            if (sc.CybomanExact != null && (sc.CybomanExact.AlreadyPatched || sc.CybomanExact.PartialOrMismatch))
+                return true;
+            if (sc.QualityNativeAa != null && sc.QualityNativeAa.AlreadyPatched)
+                return true;
+            return false;
+        }
+
+        private static bool IsGpuPatchedOrCorrupted(AmdGpuInfo gpu)
+        {
+            return gpu != null &&
+                HasAnyPatchResidual(gpu.Scan) &&
+                !string.IsNullOrWhiteSpace(gpu.AmdxcffxPath);
+        }
+
+        private static bool HasAnyPatchedOrCorruptedGpu(List<AmdGpuInfo> activeGpus)
+        {
+            if (activeGpus == null) return false;
+            for (int i = 0; i < activeGpus.Count; i++)
+            {
+                if (IsGpuPatchedOrCorrupted(activeGpus[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        private static AmdGpuInfo FindMatchingActiveGpu(List<AmdGpuInfo> activeGpus, AmdGpuInfo preferredGpu)
+        {
+            if (activeGpus == null || preferredGpu == null) return null;
+            if (!string.IsNullOrWhiteSpace(preferredGpu.PnpDeviceId))
+            {
+                for (int i = 0; i < activeGpus.Count; i++)
+                {
+                    if (string.Equals(activeGpus[i].PnpDeviceId, preferredGpu.PnpDeviceId, StringComparison.OrdinalIgnoreCase))
+                        return activeGpus[i];
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(preferredGpu.AmdxcffxPath))
+            {
+                string prefFull = Path.GetFullPath(preferredGpu.AmdxcffxPath);
+                for (int i = 0; i < activeGpus.Count; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(activeGpus[i].AmdxcffxPath) &&
+                        string.Equals(Path.GetFullPath(activeGpus[i].AmdxcffxPath), prefFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return activeGpus[i];
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static OperationResult TryRestoreSpecificPathFromDiscoveredBackup(string logName, string targetPath, int maxRetrySeconds, string reasonTag, List<AmdGpuInfo> activeGpus = null)
+        {
+            if (string.IsNullOrWhiteSpace(targetPath))
+                return OperationResult.Fail("未定位到目标驱动文件路径，无法执行恢复。");
+
+            string fullTarget = Path.GetFullPath(targetPath);
+            string backupFull = FindMatchingSignedOriginalBackup(fullTarget);
+            if (string.IsNullOrEmpty(backupFull) || !File.Exists(backupFull))
+            {
+                // IMPORTANT: Do NOT disarm boot task while driver is still patched or corrupted!
+                AppendLog(logName, string.Format("Restore failed ({0}): no matching signed original backup found for {1}", reasonTag, fullTarget));
+                return OperationResult.Fail(
+                    "未找到适用于当前显卡的原版备份文件。\n\n" +
+                    "常见原因：曾在压缩包内直接运行、删除了旧版文件夹，或原版备份目录被清理。\n\n" +
+                    "解决方法：\n" +
+                    "1. 若电脑中仍保留旧版原备份文件（amdxcffx64.*.orig.dll），可手动选择它恢复；\n" +
+                    "2. 若已彻底删除备份，请重新运行一次 AMD 官方驱动安装包覆盖安装即可恢复原版。");
+            }
+
+            AppendLog(logName, string.Format("Auto-discovered signed original backup ({0}): {1} -> {2}", reasonTag, backupFull, fullTarget));
+            string label = backupFull.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
+                ? "本机 C:\\AMD 官方安装缓存"
+                : "本地 WHQL 签名原版备份";
+            int unusedCleaned;
+            return ExecuteFallbackRestoreWithBackup(logName, fullTarget, backupFull, maxRetrySeconds, label, out unusedCleaned, activeGpus);
+        }
+
+        private static OperationResult TryRestoreFromDiscoveredBackup(string logName, List<AmdGpuInfo> activeGpus, int maxRetrySeconds, AmdGpuInfo preferredGpu = null)
         {
             AmdGpuInfo brokenOrPatchedGpu = null;
-            foreach (var g in activeGpus)
+            AmdGpuInfo freshPreferred = FindMatchingActiveGpu(activeGpus, preferredGpu);
+            if (IsGpuPatchedOrCorrupted(freshPreferred))
             {
-                if (g.Scan != null &&
-                    (g.Scan.State == PatchScanState.Patched || g.Scan.State == PatchScanState.Corrupted) &&
-                    !string.IsNullOrWhiteSpace(g.AmdxcffxPath))
+                brokenOrPatchedGpu = freshPreferred;
+            }
+            else if (activeGpus != null)
+            {
+                foreach (var g in activeGpus)
                 {
-                    brokenOrPatchedGpu = g;
-                    break;
+                    if (IsGpuPatchedOrCorrupted(g))
+                    {
+                        brokenOrPatchedGpu = g;
+                        break;
+                    }
                 }
             }
 
@@ -4282,36 +4725,55 @@ namespace NovaFSR
                 return OperationResult.Ok("当前驱动文件已是官方原版，无需恢复（已清理残留保护状态）。");
             }
 
-            string targetPath = Path.GetFullPath(brokenOrPatchedGpu.AmdxcffxPath);
-            string backupFull = FindMatchingSignedOriginalBackup(targetPath);
-            if (string.IsNullOrEmpty(backupFull) || !File.Exists(backupFull))
-            {
-                // IMPORTANT: Do NOT disarm boot task while driver is still patched!
-                AppendLog(logName, "Restore failed: guard_state.json missing AND no matching signed original backup found for " + targetPath);
-                return OperationResult.Fail(
-                    "未找到本工具的补丁记录（guard_state.json）与原版备份文件。\n\n" +
-                    "常见原因：曾在压缩包内直接运行、删除了旧版文件夹，或原版备份目录被清理。\n\n" +
-                    "解决方法：\n" +
-                    "1. 若电脑中仍保留旧版原备份文件（amdxcffx64.*.orig.dll），可手动选择它恢复；\n" +
-                    "2. 若已彻底删除备份，请重新运行一次 AMD 官方驱动安装包覆盖安装即可恢复原版。");
-            }
-
-            AppendLog(logName, "guard_state.json missing, auto-discovered signed original backup: " + backupFull);
-            string label = backupFull.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
-                ? "本机 C:\\AMD 官方安装缓存"
-                : "本地原版备份";
-            return ExecuteFallbackRestoreWithBackup(logName, targetPath, backupFull, maxRetrySeconds, label);
+            return TryRestoreSpecificPathFromDiscoveredBackup(logName, brokenOrPatchedGpu.AmdxcffxPath, maxRetrySeconds, "discovered-backup", activeGpus);
         }
 
-        public static OperationResult RestoreOriginal(bool isBootRecover, int maxRetrySeconds = 0)
+        private static void SweepRemainingPatchedGpus(string logName, List<AmdGpuInfo> allGpus, string alreadyRestoredPath, int maxRetrySeconds)
+        {
+            if (allGpus == null) return;
+            var handled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(alreadyRestoredPath))
+            {
+                try { handled.Add(Path.GetFullPath(alreadyRestoredPath)); } catch { }
+            }
+            for (int i = 0; i < allGpus.Count; i++)
+            {
+                var g = allGpus[i];
+                if (!IsGpuPatchedOrCorrupted(g)) continue;
+                string full;
+                try { full = Path.GetFullPath(g.AmdxcffxPath); } catch { continue; }
+                if (!handled.Add(full)) continue;
+                AppendLog(logName, "Sweeping additional patched/corrupted AMD driver path (e.g. legacy iGPU): " + full);
+                TryRestoreSpecificPathFromDiscoveredBackup(logName, full, maxRetrySeconds, "sweep-remaining-gpu", allGpus);
+            }
+        }
+
+        public static OperationResult RestoreOriginal(bool isBootRecover, int maxRetrySeconds = 0, AmdGpuInfo preferredGpu = null)
         {
             string logName = isBootRecover ? "boot_recover.log" : "guard.log";
             var state = LoadState();
-            var activeGpus = DiscoverAmdGpus();
+            // Include filtered integrated GPUs during restore so any legacy v1.5.1 iGPU patch can also be cleaned automatically
+            var activeGpus = DiscoverAmdGpus(includeIntegrated: true);
 
             if (state == null || string.IsNullOrWhiteSpace(state.TargetPath))
             {
-                return TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds);
+                var discRes = TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds, preferredGpu);
+                if (discRes.Success)
+                    SweepRemainingPatchedGpus(logName, activeGpus, null, maxRetrySeconds);
+                return discRes;
+            }
+
+            // Fix A: When the user explicitly selected a Patched/Corrupted GPU whose DLL differs from guard_state.json
+            // (e.g. dual AMD iGPU + dGPU systems), restore the selected GPU directly instead of checking the wrong card.
+            AmdGpuInfo freshPreferred = FindMatchingActiveGpu(activeGpus, preferredGpu);
+            if (IsGpuPatchedOrCorrupted(freshPreferred) &&
+                !string.Equals(Path.GetFullPath(freshPreferred.AmdxcffxPath), Path.GetFullPath(state.TargetPath), StringComparison.OrdinalIgnoreCase))
+            {
+                AppendLog(logName, "Selected GPU path differs from guard_state.json; restoring selected GPU directly: " + freshPreferred.AmdxcffxPath + " (state=" + state.TargetPath + ")");
+                var selRes = TryRestoreSpecificPathFromDiscoveredBackup(logName, freshPreferred.AmdxcffxPath, maxRetrySeconds, "selected-gpu-mismatch", activeGpus);
+                if (selRes.Success)
+                    SweepRemainingPatchedGpus(logName, activeGpus, freshPreferred.AmdxcffxPath, maxRetrySeconds);
+                return selRes;
             }
 
             // Check if the user updated their AMD driver to a newer DriverStore directory!
@@ -4334,6 +4796,12 @@ namespace NovaFSR
 
             if (driverUpdated && matchedActive.Signature != null && matchedActive.Signature.IsValid)
             {
+                if (HasAnyPatchedOrCorruptedGpu(activeGpus))
+                {
+                    AppendLog(logName, "Driver update detected on state GPU, but an active AMD GPU is still Patched/Corrupted; routing to discovered backup restore.");
+                    return TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds, preferredGpu);
+                }
+
                 // NEVER touch the new driver! Optionally clean up old DriverStore file only if it still exists and matches PatchedSha256.
                 AppendLog(logName, "Driver update detected! Active=" + matchedActive.AmdxcffxPath + " (Valid), Old=" + state.TargetPath);
                 if (File.Exists(state.TargetPath))
@@ -4362,12 +4830,18 @@ namespace NovaFSR
 
             if (driverUpdated && matchedActive.Scan != null && matchedActive.Scan.State == PatchScanState.Patched)
             {
-                return TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds);
+                return TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds, preferredGpu);
             }
 
             string targetPath = state.TargetPath;
             if (!File.Exists(targetPath))
             {
+                // Fix C: Do not clear state if another active AMD GPU is still patched/corrupted
+                if (HasAnyPatchedOrCorruptedGpu(activeGpus))
+                {
+                    AppendLog(logName, "state.TargetPath missing, but an active AMD GPU is still Patched/Corrupted; routing to discovered backup restore.");
+                    return TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds, preferredGpu);
+                }
                 state.PendingRecovery = false;
                 state.BootTaskArmed = false;
                 SaveState(state);
@@ -4380,20 +4854,64 @@ namespace NovaFSR
             if (!currentIntact)
             {
                 AppendLog(logName, "Target DLL is corrupted: " + targetPath + " (" + currentIntegrityErr + "). Searching signed original backup...");
-                string rescueBackup = FindMatchingSignedOriginalBackup(targetPath);
-                if (!string.IsNullOrEmpty(rescueBackup))
-                {
-                    string rLabel = rescueBackup.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
-                        ? "本机 C:\\AMD 官方安装缓存"
-                        : "本地 WHQL 签名原版备份";
-                    return ExecuteFallbackRestoreWithBackup(logName, targetPath, rescueBackup, maxRetrySeconds, rLabel);
-                }
-                return OperationResult.Fail("当前驱动文件已损坏（" + currentIntegrityErr + "），且未找到匹配的 WHQL 签名原版备份。请重新运行官方 AMD 驱动安装包修复。");
+                return TryRestoreSpecificPathFromDiscoveredBackup(logName, targetPath, maxRetrySeconds, "corrupted-target", activeGpus);
             }
 
             string currentSha = ComputeSha256(targetPath);
             if (string.Equals(currentSha, state.OriginalSha256, StringComparison.OrdinalIgnoreCase))
             {
+                // Fix B: Verify no patch residuals remain (and check WHQL signature) to prevent polluted OriginalSha256 restore loops
+                var sigCheck = NativeWin32.VerifyFileSignature(targetPath);
+                var scanCheck = ScanAmdxcffx(targetPath);
+                bool hasResidual = scanCheck == null || HasAnyPatchResidual(scanCheck);
+
+                if (hasResidual)
+                {
+                    AppendLog(logName, string.Format(
+                        "GuardState OriginalSha256 matches target, BUT target still has patch residuals/corruption (Sig={0}, Scan={1}). Falling back to signed backup discovery.",
+                        sigCheck != null && sigCheck.IsValid,
+                        scanCheck != null ? scanCheck.State.ToString() : "null"));
+                    var resPolluted = TryRestoreSpecificPathFromDiscoveredBackup(logName, targetPath, maxRetrySeconds, "polluted-original-sha", activeGpus);
+                    if (resPolluted.Success)
+                        SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
+                    return resPolluted;
+                }
+
+                // If clean of residuals yet unsigned, upgrade to matching signed WHQL original backup if one exists
+                if (sigCheck == null || !sigCheck.IsValid)
+                {
+                    string whqlBackup = FindMatchingSignedOriginalBackup(targetPath);
+                    if (!string.IsNullOrEmpty(whqlBackup))
+                    {
+                        AppendLog(logName, "Target matches OriginalSha256 without residuals, upgrading unsigned file to discovered WHQL backup: " + whqlBackup);
+                        var resWhql = TryRestoreSpecificPathFromDiscoveredBackup(logName, targetPath, maxRetrySeconds, "unsigned-original-upgrade", activeGpus);
+                        if (resWhql.Success)
+                            SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
+                        return resWhql;
+                    }
+                }
+
+                // Even if state.TargetPath is clean, check if another AMD GPU on this machine still has a patched/corrupted DLL
+                bool otherCardNeedsRestore = false;
+                string targetFull = Path.GetFullPath(targetPath);
+                foreach (var g in activeGpus)
+                {
+                    if (IsGpuPatchedOrCorrupted(g) &&
+                        !string.Equals(Path.GetFullPath(g.AmdxcffxPath), targetFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        otherCardNeedsRestore = true;
+                        break;
+                    }
+                }
+                if (otherCardNeedsRestore)
+                {
+                    AppendLog(logName, "state.TargetPath is clean, but another AMD GPU is still Patched/Corrupted. Switching to discovered backup restore.");
+                    var resOther = TryRestoreFromDiscoveredBackup(logName, activeGpus, maxRetrySeconds, preferredGpu);
+                    if (resOther.Success)
+                        SweepRemainingPatchedGpus(logName, activeGpus, null, maxRetrySeconds);
+                    return resOther;
+                }
+
                 // Already original bytes; ensure SDDL & boot task are clean
                 if (!string.IsNullOrWhiteSpace(state.OriginalSddl))
                 {
@@ -4403,24 +4921,30 @@ namespace NovaFSR
                 state.BootTaskArmed = false;
                 SaveState(state);
                 DisarmBootRecoveryTask();
-                AppendLog(logName, "Target already matches original SHA256. Disarmed boot task.");
-                return OperationResult.Ok("当前驱动文件已是官方原版（SHA256 一致），已清理保护状态。");
+                AppendLog(logName, "Target verified as clean original. Disarmed boot task.");
+                return OperationResult.Ok("当前驱动文件已是官方原版（SHA256 与完整性核验通过），已清理保护状态。");
             }
 
             if (!string.IsNullOrWhiteSpace(state.PatchedSha256) &&
                 !string.Equals(currentSha, state.PatchedSha256, StringComparison.OrdinalIgnoreCase))
             {
-                // File changed externally (neither original nor our patched hash)
+                // File changed externally or across patch modes: if already valid signed WHQL original, clean state;
+                // otherwise try matching WHQL signed backup instead of locking the user out!
                 var sigNow = NativeWin32.VerifyFileSignature(targetPath);
-                if (sigNow.IsValid)
+                if (sigNow.IsValid && !HasAnyPatchResidual(ScanAmdxcffx(targetPath)))
                 {
+                    SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
                     state.PendingRecovery = false;
                     state.BootTaskArmed = false;
                     SaveState(state);
                     DisarmBootRecoveryTask();
                     return OperationResult.Ok("当前驱动文件已更新为官方有效签名版本，已拒绝使用旧备份覆盖并清理状态。");
                 }
-                return OperationResult.Fail("当前驱动文件哈希与原版及补丁记录均不匹配，为防意外已拒绝盲目覆盖。建议重装官方 AMD 驱动。");
+                AppendLog(logName, "PatchedSha256 mismatch on unsigned/patched target; attempting WHQL signed original backup discovery.");
+                var resMis = TryRestoreSpecificPathFromDiscoveredBackup(logName, targetPath, maxRetrySeconds, "patched-sha-mismatch", activeGpus);
+                if (resMis.Success)
+                    SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
+                return resMis;
             }
 
             string backupFull = ResolveBackupPath(state.BackupRelPath);
@@ -4430,20 +4954,21 @@ namespace NovaFSR
             if (!backupIntact)
             {
                 AppendLog(logName, "Recorded backup missing/corrupted: " + (backupFull ?? "") + " (" + backupIntegrityErr + "). Searching signed original backup...");
-                string rescueBackup = FindMatchingSignedOriginalBackup(targetPath);
-                if (!string.IsNullOrEmpty(rescueBackup))
-                {
-                    string rLabel = rescueBackup.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
-                        ? "本机 C:\\AMD 官方安装缓存"
-                        : "本地 WHQL 签名原版备份";
-                    return ExecuteFallbackRestoreWithBackup(logName, targetPath, rescueBackup, maxRetrySeconds, rLabel);
-                }
-                return OperationResult.Fail("未找到可用的原始备份文件：" + (backupFull ?? "") + "。请重新安装官方 AMD 驱动恢复。");
+                var resMissingBk = TryRestoreSpecificPathFromDiscoveredBackup(logName, targetPath, maxRetrySeconds, "recorded-backup-missing", activeGpus);
+                if (resMissingBk.Success)
+                    SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
+                return resMissingBk;
             }
 
             string backupSha = ComputeSha256(backupFull);
             if (!string.Equals(backupSha, state.OriginalSha256, StringComparison.OrdinalIgnoreCase))
-                return OperationResult.Fail("备份文件 SHA256 校验失败，备份可能已损坏，已拒绝写回。");
+            {
+                AppendLog(logName, "Recorded backup SHA256 differs from state.OriginalSha256; falling back to WHQL signed backup discovery.");
+                var resBkSha = TryRestoreSpecificPathFromDiscoveredBackup(logName, targetPath, maxRetrySeconds, "backup-sha-mismatch", activeGpus);
+                if (resBkSha.Success)
+                    SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
+                return resBkSha;
+            }
 
             // Wait for file unlock if retry requested (e.g., right after game exits or during boot)
             DateTime deadline = DateTime.UtcNow.AddSeconds(Math.Max(0, maxRetrySeconds));
@@ -4477,6 +5002,7 @@ namespace NovaFSR
             }
 
             var restoredSig = NativeWin32.VerifyFileSignature(targetPath);
+            SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
             state.PendingRecovery = false;
             state.BootTaskArmed = false;
             SaveState(state);
@@ -4737,6 +5263,153 @@ namespace NovaFSR
             }
         }
 
+        // ==================== Windows 11 Smart App Control (Read-Only Detection) ====================
+        public static SmartAppControlState GetSmartAppControlState()
+        {
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\CI\Policy"))
+                {
+                    if (key == null) return SmartAppControlState.NotApplicable;
+                    object val = key.GetValue("VerifiedAndReputablePolicyState");
+                    if (val == null) return SmartAppControlState.NotApplicable;
+                    int iv = Convert.ToInt32(val);
+                    if (iv == 1) return SmartAppControlState.On;
+                    if (iv == 2) return SmartAppControlState.Evaluation;
+                    if (iv == 0) return SmartAppControlState.Off;
+                }
+            }
+            catch { }
+            return SmartAppControlState.NotApplicable;
+        }
+
+        public static string DescribeSmartAppControlState(SmartAppControlState st)
+        {
+            switch (st)
+            {
+                case SmartAppControlState.On: return "已开启（会拦截未签名 amdxcffx64.dll）";
+                case SmartAppControlState.Evaluation: return "评估模式";
+                case SmartAppControlState.Off: return "已关闭";
+                default: return "未启用 / 不适用";
+            }
+        }
+
+        // ==================== AMD Driver-Level FSR 4 Override (UMD\FsrOverride) ====================
+        private static string ResolveGpuClassSubKey(string pnpDeviceId)
+        {
+            if (string.IsNullOrWhiteSpace(pnpDeviceId)) return "";
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + pnpDeviceId))
+                {
+                    if (key == null) return "";
+                    return (Convert.ToString(key.GetValue("Driver")) ?? "").Trim();
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static FsrOverrideState GetGpuFsrOverrideState(AmdGpuInfo gpu, out string umdKeyPath)
+        {
+            umdKeyPath = "";
+            if (gpu == null || string.IsNullOrWhiteSpace(gpu.PnpDeviceId))
+                return FsrOverrideState.Unknown;
+
+            string sub = ResolveGpuClassSubKey(gpu.PnpDeviceId);
+            if (string.IsNullOrWhiteSpace(sub))
+                return FsrOverrideState.Unknown;
+
+            umdKeyPath = @"SYSTEM\CurrentControlSet\Control\Class\" + sub + @"\UMD";
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(umdKeyPath))
+                {
+                    if (key == null) return FsrOverrideState.Missing;
+                    object val = key.GetValue("FsrOverride");
+                    if (val == null) return FsrOverrideState.Missing;
+
+                    byte[] bytes = val as byte[];
+                    if (bytes != null)
+                    {
+                        if (bytes.Length == 0) return FsrOverrideState.Unknown;
+                        if (bytes[0] == (byte)'1' || bytes[0] == 1) return FsrOverrideState.Enabled;
+                        if (bytes[0] == (byte)'0' || bytes[0] == 0) return FsrOverrideState.Disabled;
+                        return FsrOverrideState.Unknown;
+                    }
+
+                    string strVal = val as string;
+                    if (strVal != null)
+                    {
+                        string trimmed = strVal.Trim('\0', ' ', '\t', '\r', '\n');
+                        if (trimmed == "1") return FsrOverrideState.Enabled;
+                        if (trimmed == "0") return FsrOverrideState.Disabled;
+                        return FsrOverrideState.Unknown;
+                    }
+
+                    if (val is int)
+                    {
+                        int iv = (int)val;
+                        if (iv == 1) return FsrOverrideState.Enabled;
+                        if (iv == 0) return FsrOverrideState.Disabled;
+                    }
+                }
+            }
+            catch
+            {
+                return FsrOverrideState.Unknown;
+            }
+            return FsrOverrideState.Unknown;
+        }
+
+        public static OperationResult SetGpuFsrOverrideEnabled(AmdGpuInfo gpu, bool enable)
+        {
+            if (!NativeWin32.IsAdministrator())
+                return OperationResult.Fail("需要管理员权限才能修改驱动级 FSR 4 开关（UMD\\FsrOverride）。");
+            if (gpu == null || string.IsNullOrWhiteSpace(gpu.PnpDeviceId) ||
+                !gpu.PnpDeviceId.StartsWith("PCI\\VEN_1002", StringComparison.OrdinalIgnoreCase))
+            {
+                return OperationResult.Fail("未选中有效的 AMD 显卡。");
+            }
+
+            string sub = ResolveGpuClassSubKey(gpu.PnpDeviceId);
+            if (string.IsNullOrWhiteSpace(sub))
+                return OperationResult.Fail("未定位到该显卡的注册表驱动键。");
+
+            string umdKeyPath = @"SYSTEM\CurrentControlSet\Control\Class\" + sub + @"\UMD";
+            try
+            {
+                using (var key = Registry.LocalMachine.CreateSubKey(umdKeyPath))
+                {
+                    if (key == null)
+                        return OperationResult.Fail("无法打开注册表写权限：" + umdKeyPath);
+                    byte[] payload = enable ? new byte[] { 0x31, 0x00 } : new byte[] { 0x30, 0x00 };
+                    key.SetValue("FsrOverride", payload, RegistryValueKind.Binary);
+                }
+                AppendLog("guard.log", string.Format("SetGpuFsrOverrideEnabled({0}, {1}) -> {2}", gpu.DisplayName, enable, sub));
+                return OperationResult.Ok(enable
+                    ? "已开启驱动级 FSR 4 开关（UMD\\FsrOverride=1）。重启游戏后生效，最小化或仅驱动安装下也可正常触发 FSR 4 升级。"
+                    : "已关闭驱动级 FSR 4 开关（UMD\\FsrOverride=0）。重启游戏后生效。");
+            }
+            catch (Exception ex)
+            {
+                return OperationResult.Fail("写入 UMD\\FsrOverride 失败：" + ex.Message);
+            }
+        }
+
+        public static string DescribeFsrOverrideState(FsrOverrideState st)
+        {
+            switch (st)
+            {
+                case FsrOverrideState.Enabled: return "已开启";
+                case FsrOverrideState.Disabled: return "已关闭";
+                case FsrOverrideState.Missing: return "未设置（默认关闭）";
+                default: return "未知";
+            }
+        }
+
         // ==================== Anti-Crash Utilities (Shader Cache & TDR Timeout) ====================
         public static ShaderCacheCleanResult ClearAmdShaderCaches()
         {
@@ -4847,7 +5520,8 @@ namespace NovaFSR
             sb.AppendLine("CybomanPakLocal: " + LocalCybomanExactPakPath + " (Exists=" + File.Exists(LocalCybomanExactPakPath) + ")");
             sb.AppendLine("CybomanPakCache: " + PersistentCybomanExactPakPath + " (Exists=" + File.Exists(PersistentCybomanExactPakPath) + ")");
             sb.AppendLine("ResolvedPak: " + CybomanExactPakPath + " (Exists=" + File.Exists(CybomanExactPakPath) + ")");
-            sb.AppendLine("BootTaskArmed: " + IsBootRecoveryTaskArmed() + " | TdrDelay: " + GetTdrDelaySeconds() + "s | WuBlocked: " + CheckDriverAutoUpdateStatus().WuDriverUpdatesBlocked + " | Watermark: " + IsFsr4WatermarkEnabled());
+            var sacSt = GetSmartAppControlState();
+            sb.AppendLine("BootTaskArmed: " + IsBootRecoveryTaskArmed() + " | TdrDelay: " + GetTdrDelaySeconds() + "s | WuBlocked: " + CheckDriverAutoUpdateStatus().WuDriverUpdatesBlocked + " | Watermark: " + IsFsr4WatermarkEnabled() + " | SmartAppControl: " + sacSt + " (" + DescribeSmartAppControlState(sacSt) + ")");
 
             var state = LoadState();
             sb.AppendLine("GuardState: " + (state == null ? "NONE" : string.Format("Pending={0}, Target={1}, Backup={2}, PatchedAt={3}",
@@ -4857,13 +5531,16 @@ namespace NovaFSR
             sb.AppendLine("GpuSpoofRecord: " + (spoofRec == null ? "NONE" : string.Format("{0} -> {1} ({2})",
                 spoofRec.OriginalInfName, spoofRec.SpoofedName, spoofRec.PnpDeviceId)));
 
-            var gpus = cachedGpus ?? DiscoverAmdGpus();
-            sb.AppendLine("AMD GPUs (" + gpus.Count + "):");
+            var gpus = cachedGpus ?? DiscoverAmdGpus(includeIntegrated: false);
+            sb.AppendLine("AMD Discrete GPUs (" + gpus.Count + "):");
             foreach (var g in gpus)
             {
                 var sp = GpuSpoofEngine.InspectGpu(g);
                 sb.AppendLine("  - Display: " + g.DisplayName + " | OrigHW: " + (sp.OriginalHardwareName ?? "?") + " | SpoofState: " + sp.State);
                 sb.AppendLine("    PNP: " + g.PnpDeviceId + " | iGPU=" + g.IsLikelyIntegrated + " | Status=" + g.Status + " | Driver=" + g.ShownDriverVersion + " (" + g.DriverVersion + ")");
+                string umdPath;
+                var fsrOvr = GetGpuFsrOverrideState(g, out umdPath);
+                sb.AppendLine("    FsrOverride: " + fsrOvr + " | " + DescribeFsrOverrideState(fsrOvr) + (string.IsNullOrEmpty(umdPath) ? "" : (" [" + umdPath + "]")));
                 sb.AppendLine(string.Format("    DLL: {0} | v{1} | Size={2:0.00} MB ({3} bytes) | SHA256={4}",
                     g.AmdxcffxPath,
                     g.FileVersion,
@@ -4886,6 +5563,32 @@ namespace NovaFSR
                         g.Scan.QualityNativeAa.ActiveRatio > 0f ? g.Scan.QualityNativeAa.ActiveRatio : 1.5f,
                         g.Scan.QualityNativeAa.StatusSummary));
             }
+
+            try
+            {
+                var allWithIgpus = DiscoverAmdGpus(includeIntegrated: true);
+                var igpus = new List<AmdGpuInfo>();
+                for (int i = 0; i < allWithIgpus.Count; i++)
+                {
+                    if (allWithIgpus[i].IsLikelyIntegrated)
+                        igpus.Add(allWithIgpus[i]);
+                }
+                if (igpus.Count > 0)
+                {
+                    sb.AppendLine("Filtered AMD Integrated GPUs (" + igpus.Count + ", auto-hidden in UI):");
+                    for (int i = 0; i < igpus.Count; i++)
+                    {
+                        var ig = igpus[i];
+                        sb.AppendLine(string.Format("  - {0} ({1}) | Driver={2} | DLL={3} | Scan={4}",
+                            ig.DisplayName,
+                            ig.HardwareDevId,
+                            ig.ShownDriverVersion,
+                            ig.AmdxcffxPath,
+                            ig.Scan != null ? ig.Scan.State.ToString() : "null"));
+                    }
+                }
+            }
+            catch { }
 
             var dxgiList = NativeWin32.QueryDxgiAdapterSummaries();
             if (dxgiList.Count > 0)

@@ -11,6 +11,10 @@
 | FB-003 | 2026-12-23 | v1.4.1 | 软件升级与桌面快捷方式 (`SelfUpdater` / `MainWindow` / `Program`) | 在线升级或下载新版后自动覆盖旧版本并支持桌面快捷方式 | 中 | 已实现 (v1.4.2) |
 | FB-004 | 2026-12-25 | v1.5.0 | P6 质量档 1.0× vs 性能档 2.0× | 静态截图肉眼差距小但帧数差距大（161 vs 310 FPS） | 低 | 非 Bug（核验已生效） |
 | FB-005 | 2026-12-25 | v1.5.0 | 驱动写入/恢复安全性、PE 校验、防污染、UI 禁用态 (`DriverEngine` / `MainWindow` / `TitaniumControls`) | 部分用户出现 Exact/Lite 同时变灰且无提示（RX 9070 GRE 诊断实锤为 DLL 中途截断损坏且坏备份污染） | 高 | 已修复 (v1.5.1) |
+| FB-006 | 2026-12-25 | v1.5.1 | 最小化/仅驱动安装 (`DriverEngine` / `MainWindow`) | AMD 最小化安装或仅驱动安装时 `UMD\FsrOverride` 默认未开启（值为 2），游戏内 FSR 4 升频未触发 | 中高 | 已修复 (v1.5.2) |
+| FB-007 | 2026-12-26 | v1.5.1 | 开机自愈计划任务 (`DriverEngine` / `MainWindow`) | 安全软件拦截 `schtasks.exe /Create` 导致「注册开机自愈计划任务异常：拒绝访问」 | 高 | 已修复 (v1.5.2) |
+| FB-008 | 2026-12-26 | v1.5.1 | Win11 智能应用控制 (`DriverEngine` / `MainWindow`) | Win11 SAC 拦截加载未签名 `amdxcffx64.dll` 导致弹窗「此应用的一部分已被阻止」且 FSR 升频未激活 | 高 | 已修复 (v1.5.2) |
+| FB-009 | 2026-12-26 | v1.5.1 | 核显干扰与双卡/状态污染恢复死循环 (`DriverEngine` / `MainWindow`) | Ryzen CPU 自带核显与独显并存（各自独立 DriverStore）导致误切与 `guard_state.json` 错位，点「恢复原版驱动」提示 SHA256 一致但仍亮黄灯 | 高 | 已修复 (v1.5.2) |
 
 ---
 
@@ -132,3 +136,77 @@ GitHub 在线升级或用户手动下载运行新版 `NovaFSR.exe` 后，自动�
 - [x] 增强 `FindMatchingSignedOriginalBackup` 支持 PE 头指纹匹配（为丢失 `.rsrc` 版本资源的损坏 DLL 精准找回历史 WHQL 签名原版备份），新增 `RepairCorruptedDriver` 与 `CleanupCorruptedBackups`。
 - [x] 修复 UI：`Exact`/`Lite` 与旋钮不可用时保留点击交互以弹出原因/补全/修复弹层，开启 `ToolTipService.SetShowOnDisabled`，损坏态启动自动弹出「一键修复原版驱动」，并增强日志与诊断报告（DLL 大小、备份列表、`boot_recover.log` 前置）。
 - [x] 新增在线更新连通提示：检查更新、一键升级与缺 `.pak` 补全失败时明确提示需网络能连通 GitHub，否则请直接获取最新版压缩包覆盖安装。
+
+---
+
+## [FB-006] AMD 最小化安装 / 仅驱动程序下游戏内 FSR 4 未生效
+
+- **反馈日期**：2026-12-25
+- **涉及版本**：v1.5.1
+- **模块**：`src/DriverEngine.cs` / `src/MainWindow.cs` / `src/Program.cs`
+- **状态**：已修复 (v1.5.2)
+- **优先级**：中高
+
+### 根因定位
+反汇编 `amdxc64.dll`（26.12.1）实锤：`UMD\FsrOverride` 缺省值为 `2`（INF 不写入），而 `UpdateFfxApiProvider` 入口严格判断 `== 1` 才转发请求给 `amdxcffx64.dll`。DDU 干净重装选择最小化安装/仅驱动安装且未通过 Adrenalin 打开 FSR 4 开关时，补丁虽已写入但游戏不会激活 FSR 4。
+
+### 修复方案（已完成）
+- [x] 新增 `DriverEngine.GetGpuFsrOverrideState` / `SetGpuFsrOverrideEnabled`（写入标准 `REG_BINARY` `31 00` / `30 00`）并在 `--status` 与诊断报告中输出。
+- [x] 「硬件与工具」新增「驱动级 FSR 4 开关（`UMD\FsrOverride`）」状态显示与一键切换按钮。
+- [x] 启用确认弹层检测到独显未开启 `FsrOverride` 时，提供默认勾选的「同步开启驱动级 FSR 4 开关」选项。
+
+---
+
+## [FB-007] 注册开机自愈计划任务异常：拒绝访问
+
+- **反馈日期**：2026-12-26
+- **涉及版本**：v1.5.1
+- **模块**：`src/DriverEngine.cs` / `src/MainWindow.cs`
+- **状态**：已修复 (v1.5.2)
+- **优先级**：高
+
+### 根因定位
+国产安全软件/主动防御（火绒、360、电脑管家等）拦截未签名程序拉起 `schtasks.exe /Create` 子进程，导致抛出 `Win32Exception: 拒绝访问` 并阻塞补丁启用流程；且 `IsBootRecoveryTaskArmed()` 缺少异常保护。
+
+### 修复方案（已完成）
+- [x] 使用 `Schedule.Service` COM 反射接口优先执行查询、注册与删除计划任务，失败时再回退 `schtasks.exe`。
+- [x] 加固 `IsBootRecoveryTaskArmed()` 异常保护（避免禁用 `schtasks.exe` 时启动异常）。
+- [x] `OperationResult` 增加 `IsBootTaskBlocked`；计划任务注册仍被拦截时弹出提示并提供「跳过开机自愈并继续启用」降级选项。
+
+---
+
+## [FB-008] Win11 弹窗「此应用的一部分已被阻止」且 FSR 升频未激活
+
+- **反馈日期**：2026-12-26
+- **涉及版本**：v1.5.1
+- **模块**：`src/DriverEngine.cs` / `src/MainWindow.cs` / `src/Program.cs`
+- **状态**：已修复 (v1.5.2)
+- **优先级**：高
+
+### 根因定位
+Windows 11「智能应用控制（Smart App Control / SAC）」在内核策略层直接拦截游戏进程加载签名临时失效的 `amdxcffx64.dll`，且不受 Defender 白名单豁免。
+
+### 修复方案（已完成）
+- [x] 新增 `DriverEngine.GetSmartAppControlState()` 只读检测 `HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState`，并在 `--status` 与诊断报告中输出。
+- [x] 启用确认弹层检测到 `On`（`1`）时展示醒目警告卡片及「打开 Windows 安全中心」一键跳转按钮；刷新日志与内置文档同步补充指引。
+
+---
+
+## [FB-009] 点击「恢复原版驱动」提示 SHA256 一致但仍亮黄灯（恢复死循环）
+
+- **反馈日期**：2026-12-26
+- **涉及版本**：v1.5.1
+- **模块**：`src/DriverEngine.cs` / `src/MainWindow.cs`
+- **状态**：已修复 (v1.5.2)
+- **优先级**：高
+
+### 根因定位
+1. `ExecuteRestoreAsync()` 调用 `RestoreOriginal(false, 3)` 未传入当前选中显卡 `_selectedGpu`，双 AMD 显卡（核显+独显）且 `guard_state.json` 指向另一张干净卡时，直接返回「已是官方原版」而未恢复选中的补丁态独显。
+2. `RestoreOriginal` 仅比对 `currentSha == state.OriginalSha256`，未同步核验 `WinVerifyTrust` 签名及扫描状态；若历史状态记录被污染也会卡死在该分支。
+3. `HasRecoverableBackupFor` 未校验 `state.TargetPath` 是否对应当前选中显卡及备份文件数字签名。
+
+### 修复方案（已完成）
+- [x] **默认直接屏蔽 AMD 核显**：`DiscoverAmdGpus(includeIntegrated = false)` 默认过滤所有 APU/CPU 核显（硬件 `DEV_11/13/14/15/16/17/19/98/99*` 优先判定 + `DEV_73/74/75/66..6F*` 独显白名单防误杀 + 补全带空格/`(TM)` 核显命名正则），从源头消除 Ryzen 7000/9000 亮机核显与独显并存时的双卡误切和 `guard_state.json` 错位；同时 `RestoreOriginal` 仍静默扫描并顺手清理旧版本误打在核显上的残留补丁。
+- [x] `RestoreOriginal` 增加 `preferredGpu` 参数并在 `ExecuteRestoreAsync()` 传入 `_selectedGpu`；若选中卡处于 `Patched`/`Corrupted` 且与 `state.TargetPath` 不同，直接针对选中卡自动匹配 WHQL 签名原版备份恢复。
+- [x] 全分支闭环兜底：`currentSha == state.OriginalSha256`、`currentSha != state.PatchedSha256`、`backupSha != state.OriginalSha256` 全部接入 `HasAnyPatchResidual` 全子项残留校验与 `FindMatchingSignedOriginalBackup` 自动找回，彻底杜绝假恢复与状态死锁。
+- [x] 加固 `HasRecoverableBackupFor` 路径匹配与签名校验，`ApplyPatch` 增加局部补丁残留防污染拦截，并在 `ExecuteFallbackRestoreWithBackup` 中同步更新 `PnpDeviceId`。

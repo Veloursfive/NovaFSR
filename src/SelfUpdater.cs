@@ -218,42 +218,13 @@ namespace NovaFSR
         {
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "schtasks.exe",
-                    Arguments = "/Query /TN \"" + DriverEngine.BootTaskName + "\" /XML",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using (var p = new Process { StartInfo = psi })
-                {
-                    var outSb = new StringBuilder();
-                    var errSb = new StringBuilder();
-                    object ioLock = new object();
-                    p.OutputDataReceived += (s, e) => { if (e.Data != null) { lock (ioLock) { outSb.AppendLine(e.Data); } } };
-                    p.ErrorDataReceived += (s, e) => { if (e.Data != null) { lock (ioLock) { errSb.AppendLine(e.Data); } } };
-                    p.Start();
-                    p.BeginOutputReadLine();
-                    p.BeginErrorReadLine();
-                    bool exited = p.WaitForExit(5000);
-                    if (!exited)
-                    {
-                        try { p.CancelOutputRead(); } catch { }
-                        try { p.CancelErrorRead(); } catch { }
-                        try { if (!p.HasExited) p.Kill(); } catch { }
-                        return "";
-                    }
-                    p.WaitForExit();
-                    if (p.ExitCode != 0) return "";
-                    string xml;
-                    lock (ioLock) { xml = outSb.ToString(); }
-                    var m = Regex.Match(xml, @"<Command>(.*?)</Command>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-                    if (!m.Success) return "";
-                    string cmd = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value).Trim().Trim('"');
-                    return cmd;
-                }
+                string xml;
+                if (!DriverEngine.TryReadBootTaskXml(out xml) || string.IsNullOrWhiteSpace(xml))
+                    return "";
+                var m = Regex.Match(xml, @"<Command>(.*?)</Command>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+                if (!m.Success) return "";
+                string cmd = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value).Trim().Trim('"');
+                return cmd;
             }
             catch
             {

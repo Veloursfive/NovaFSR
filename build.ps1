@@ -148,6 +148,7 @@ $sources = @(
     (Join-Path $SrcDir "DriverEngine.cs"),
     (Join-Path $SrcDir "GpuSpoofEngine.cs"),
     (Join-Path $SrcDir "SelfUpdater.cs"),
+    (Join-Path $SrcDir "KnobAcousticEngine.cs"),
     (Join-Path $SrcDir "TitaniumControls.cs"),
     (Join-Path $SrcDir "MainWindow.cs"),
     (Join-Path $SrcDir "Program.cs")
@@ -176,13 +177,51 @@ $cscArgs = @(
     "/win32manifest:$Manifest",
     "/win32icon:$IconPath"
 )
+
+# Pack embedded Anthropic font family & theme artwork resources (WPF Pack URI: pack://application:,,,/NovaFSR;component/...)
+$FontsDir = Join-Path $RootDir "assets\fonts"
+$ThemesDir = Join-Path $RootDir "assets\themes"
+$TempResources = Join-Path ([System.IO.Path]::GetTempPath()) ("NovaFSR_" + [Guid]::NewGuid().ToString("N") + ".g.resources")
+$hasPackedResources = $false
+$resEntries = @()
+if (Test-Path -LiteralPath $FontsDir) {
+    Get-ChildItem -LiteralPath $FontsDir -Filter "*.ttf" | Sort-Object Name | ForEach-Object {
+        $resEntries += @{ Key = ("fonts/" + $_.Name.ToLowerInvariant()); Path = $_.FullName }
+    }
+}
+if (Test-Path -LiteralPath $ThemesDir) {
+    Get-ChildItem -LiteralPath $ThemesDir -File | Sort-Object Name | ForEach-Object {
+        $resEntries += @{ Key = ("themes/" + $_.Name.ToLowerInvariant()); Path = $_.FullName }
+    }
+}
+if ($resEntries.Count -gt 0) {
+    $rw = New-Object System.Resources.ResourceWriter($TempResources)
+    try {
+        foreach ($ent in $resEntries) {
+            $msAsset = New-Object System.IO.MemoryStream(,[System.IO.File]::ReadAllBytes($ent.Path))
+            $rw.AddResource($ent.Key, $msAsset)
+        }
+        $rw.Generate()
+        $hasPackedResources = $true
+    } finally {
+        $rw.Dispose()
+    }
+    $cscArgs += "/resource:$TempResources,NovaFSR.g.resources"
+}
+
 foreach ($r in $refs) { $cscArgs += "/reference:$r" }
 $cscArgs += $sources
 
-Write-Host "[1/2] Compiling NovaFSR.exe (Titanium Knob UI + Anti-Crash Engine)..." -ForegroundColor Cyan
-& $Csc @cscArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "编译失败，退出码: $LASTEXITCODE"
+Write-Host "[1/2] Compiling NovaFSR.exe (Titanium Knob UI + Anthropic Typography + Anti-Crash Engine)..." -ForegroundColor Cyan
+try {
+    & $Csc @cscArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "编译失败，退出码: $LASTEXITCODE"
+    }
+} finally {
+    if ($hasPackedResources -and (Test-Path -LiteralPath $TempResources)) {
+        Remove-Item -LiteralPath $TempResources -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Verify companion assets (rules.json & optional cyboman_exact.pak)

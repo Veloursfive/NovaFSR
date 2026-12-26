@@ -9,8 +9,8 @@ using System.Windows;
 [assembly: AssemblyCompany("时一Five")]
 [assembly: AssemblyProduct("NovaFSR")]
 [assembly: AssemblyCopyright("Copyright © 2026 时一Five")]
-[assembly: AssemblyVersion("1.5.1.0")]
-[assembly: AssemblyFileVersion("1.5.1.0")]
+[assembly: AssemblyVersion("1.5.2.0")]
+[assembly: AssemblyFileVersion("1.5.2.0")]
 
 namespace NovaFSR
 {
@@ -84,17 +84,22 @@ namespace NovaFSR
             Console.WriteLine("BootTaskArmed: " + DriverEngine.IsBootRecoveryTaskArmed());
             Console.WriteLine("TdrDelaySeconds: " + DriverEngine.GetTdrDelaySeconds());
             Console.WriteLine("Fsr4Watermark: " + DriverEngine.IsFsr4WatermarkEnabled());
+            var sacSt = DriverEngine.GetSmartAppControlState();
+            Console.WriteLine("SmartAppControl: " + sacSt + " (" + DriverEngine.DescribeSmartAppControlState(sacSt) + ")");
 
             var wu = DriverEngine.CheckDriverAutoUpdateStatus();
             Console.WriteLine("WuDriverUpdatesBlocked: " + wu.WuDriverUpdatesBlocked);
 
             var gpus = DriverEngine.DiscoverAmdGpus();
-            Console.WriteLine("AMD GPUs Found: " + gpus.Count);
+            Console.WriteLine("AMD Discrete GPUs Found: " + gpus.Count + " (iGPUs auto-filtered)");
             foreach (var g in gpus)
             {
                 Console.WriteLine("  - DisplayName: " + g.DisplayName);
                 Console.WriteLine("    PNPDeviceID: " + g.PnpDeviceId + " (" + g.HardwareDevId + ")");
                 Console.WriteLine("    DriverVersion: " + g.ShownDriverVersion + " (" + g.DriverVersion + ") | Status: " + g.Status + " | iGPU=" + g.IsLikelyIntegrated);
+                string umdPath;
+                var fsrOvr = DriverEngine.GetGpuFsrOverrideState(g, out umdPath);
+                Console.WriteLine("    FsrOverride: " + fsrOvr + " (" + DriverEngine.DescribeFsrOverrideState(fsrOvr) + ")" + (string.IsNullOrEmpty(umdPath) ? "" : (" [" + umdPath + "]")));
                 Console.WriteLine("    ComboLabel: " + g.ToString());
                 Console.WriteLine("    amdxcffx64: " + g.AmdxcffxPath + " (v" + g.FileVersion + ")");
                 Console.WriteLine("    SHA256: " + g.Sha256);

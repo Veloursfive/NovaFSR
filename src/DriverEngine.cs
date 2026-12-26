@@ -19,6 +19,7 @@ namespace NovaFSR
         Patched,
         UnsupportedPattern,
         FileNotFound,
+        Corrupted,
         Error
     }
 
@@ -292,7 +293,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.5.0";
+        public const string AppVersion = "1.5.1";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -770,6 +771,15 @@ namespace NovaFSR
                             string archLabel, skipReason;
                             string targetArch = DetectCybomanTargetArch(gpu, out archLabel, out skipReason);
                             gpu.Scan = ScanAmdxcffx(dllPath, targetArch, skipReason);
+                            if (gpu.Scan != null && gpu.Scan.State == PatchScanState.OriginalPatchable &&
+                                (gpu.Signature == null || !gpu.Signature.IsValid) &&
+                                (string.IsNullOrWhiteSpace(gpu.FileVersion) ||
+                                 string.Equals(gpu.FileVersion, "未知", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(gpu.FileVersion, "unknown", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                gpu.Scan.State = PatchScanState.Corrupted;
+                                gpu.Scan.Message = "驱动文件缺少版本资源且数字签名无效，疑似截断或已损坏。";
+                            }
                         }
                         else
                         {
@@ -2533,6 +2543,492 @@ namespace NovaFSR
             return finalBuf;
         }
 
+        // ==================== PE64 Integrity Check & Header Fingerprint ====================
+        private struct PeHeaderFingerprint
+        {
+            public uint TimeDateStamp;
+            public uint SizeOfCode;
+            public uint AddressOfEntryPoint;
+            public uint SizeOfImage;
+        }
+
+        private static bool IsMissingVersionString(string v)
+        {
+            if (string.IsNullOrWhiteSpace(v)) return true;
+            string t = v.Trim();
+            return string.Equals(t, "未知", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(t, "unknown", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool ValidatePe64Integrity(byte[] data, out string reason)
+        {
+            reason = "";
+            if (data == null || data.Length < 0x400)
+            {
+                reason = string.Format("PE 文件过小或被截断（当前 {0} 字节）", data == null ? 0 : data.Length);
+                return false;
+            }
+            if (data[0] != 'M' || data[1] != 'Z')
+            {
+                reason = "缺少有效的 MZ 文件头";
+                return false;
+            }
+
+            int peOff = BitConverter.ToInt32(data, 0x3C);
+            if (peOff <= 0 || peOff + 24 + 160 > data.Length)
+            {
+                reason = "PE 头偏移越界或文件被截断";
+                return false;
+            }
+            if (data[peOff] != 'P' || data[peOff + 1] != 'E' || data[peOff + 2] != 0 || data[peOff + 3] != 0)
+            {
+                reason = "缺少有效的 PE 签名";
+                return false;
+            }
+
+            ushort numSections = BitConverter.ToUInt16(data, peOff + 6);
+            ushort optHeaderSize = BitConverter.ToUInt16(data, peOff + 20);
+            int optOff = peOff + 24;
+            if (numSections == 0 || numSections > 96)
+            {
+                reason = string.Format("PE 节区数量异常（{0}）", numSections);
+                return false;
+            }
+            if (optHeaderSize < 160 || optOff + optHeaderSize > data.Length)
+            {
+                reason = "PE 可选头长度异常或文件被截断";
+                return false;
+            }
+
+            ushort magic = BitConverter.ToUInt16(data, optOff);
+            if (magic != 0x20B)
+            {
+                reason = string.Format("非 PE32+ (x64) 格式（magic=0x{0:X4}）", magic);
+                return false;
+            }
+
+            uint sizeOfHeaders = BitConverter.ToUInt32(data, optOff + 60);
+            uint numRvaAndSizes = BitConverter.ToUInt32(data, optOff + 108);
+            int secTableOff = optOff + optHeaderSize;
+            long secTableEnd = (long)secTableOff + 40L * numSections;
+            if (secTableEnd > data.Length || (sizeOfHeaders > 0 && secTableEnd > sizeOfHeaders))
+            {
+                reason = "PE 节区表越界或文件头部损坏";
+                return false;
+            }
+
+            long fileLen = data.Length;
+            var allSections = new List<PeSectionRange>(numSections);
+            for (int i = 0; i < numSections; i++)
+            {
+                int off = secTableOff + i * 40;
+                uint virtSize = BitConverter.ToUInt32(data, off + 8);
+                uint virtAddr = BitConverter.ToUInt32(data, off + 12);
+                uint rawSize = BitConverter.ToUInt32(data, off + 16);
+                uint rawPtr = BitConverter.ToUInt32(data, off + 20);
+                uint chars = BitConverter.ToUInt32(data, off + 36);
+                string name = Encoding.ASCII.GetString(data, off, 8).TrimEnd('\0');
+
+                if (rawSize > 0)
+                {
+                    long rawEnd = (long)rawPtr + (long)rawSize;
+                    if (rawPtr == 0 || rawEnd > fileLen)
+                    {
+                        reason = string.Format("驱动文件被截断：节区 {0} 预期结束于 0x{1:X}，实际文件仅 0x{2:X} 字节（{3:0.0} MB）",
+                            name, rawEnd, fileLen, fileLen / (1024.0 * 1024.0));
+                        return false;
+                    }
+                }
+
+                allSections.Add(new PeSectionRange
+                {
+                    Name = name,
+                    HeaderOffset = off,
+                    VirtualAddress = virtAddr,
+                    VirtualSize = virtSize,
+                    RawOffset = (int)rawPtr,
+                    RawSize = (int)rawSize,
+                    Characteristics = chars
+                });
+            }
+
+            int dirsOff = optOff + 112;
+            // DataDirectory[4]: Security directory (file offset, NOT RVA)
+            if (numRvaAndSizes > 4 && dirsOff + 8 * 5 <= optOff + optHeaderSize)
+            {
+                uint secOff = BitConverter.ToUInt32(data, dirsOff + 8 * 4);
+                uint secSz = BitConverter.ToUInt32(data, dirsOff + 8 * 4 + 4);
+                if (secOff != 0)
+                {
+                    long secEnd = (long)secOff + (long)secSz;
+                    if (secEnd > fileLen)
+                    {
+                        reason = string.Format("驱动文件尾部签名表被截断（预期结束于 0x{0:X}，实际 0x{1:X} 字节）", secEnd, fileLen);
+                        return false;
+                    }
+                }
+            }
+
+            // DataDirectory[0]: Export directory must be present and non-zero if declared
+            if (numRvaAndSizes > 0 && dirsOff + 8 <= optOff + optHeaderSize)
+            {
+                uint expRva = BitConverter.ToUInt32(data, dirsOff);
+                uint expSz = BitConverter.ToUInt32(data, dirsOff + 4);
+                if (expRva != 0 && expSz >= 40)
+                {
+                    int expRaw = PeRvaToRaw(allSections, expRva);
+                    if (expRaw < 0 || (long)expRaw + 40L > fileLen)
+                    {
+                        reason = "驱动导出表 (Export Directory) 缺失或越界，文件已损坏";
+                        return false;
+                    }
+                    uint numberOfFunctions = BitConverter.ToUInt32(data, expRaw + 20);
+                    uint addrOfFunctions = BitConverter.ToUInt32(data, expRaw + 28);
+                    if (numberOfFunctions == 0 || addrOfFunctions == 0)
+                    {
+                        reason = "驱动导出表内容为空（疑似尾部零填充损坏）";
+                        return false;
+                    }
+                }
+            }
+
+            // DataDirectory[2]: Resource directory must be present and non-zero if declared (catches missing FileVersion / zeroed tail)
+            if (numRvaAndSizes > 2 && dirsOff + 8 * 3 <= optOff + optHeaderSize)
+            {
+                uint rsrcRva = BitConverter.ToUInt32(data, dirsOff + 8 * 2);
+                uint rsrcSz = BitConverter.ToUInt32(data, dirsOff + 8 * 2 + 4);
+                if (rsrcRva != 0 && rsrcSz >= 16)
+                {
+                    int rsrcRaw = PeRvaToRaw(allSections, rsrcRva);
+                    if (rsrcRaw < 0 || (long)rsrcRaw + (long)rsrcSz > fileLen)
+                    {
+                        reason = "驱动资源节 (.rsrc) 缺失或越界，文件已损坏";
+                        return false;
+                    }
+                    ushort numNamed = BitConverter.ToUInt16(data, rsrcRaw + 12);
+                    ushort numId = BitConverter.ToUInt16(data, rsrcRaw + 14);
+                    if ((numNamed + numId) == 0)
+                    {
+                        reason = "驱动资源表 (.rsrc) 内容为空（疑似尾部零填充损坏）";
+                        return false;
+                    }
+                }
+            }
+
+            // DataDirectory[5]: Base relocation directory must be valid and non-zero if declared
+            if (numRvaAndSizes > 5 && dirsOff + 8 * 6 <= optOff + optHeaderSize)
+            {
+                uint relocRva = BitConverter.ToUInt32(data, dirsOff + 8 * 5);
+                uint relocSz = BitConverter.ToUInt32(data, dirsOff + 8 * 5 + 4);
+                if (relocRva != 0 && relocSz >= 8)
+                {
+                    int relocRaw = PeRvaToRaw(allSections, relocRva);
+                    if (relocRaw < 0 || (long)relocRaw + (long)relocSz > fileLen)
+                    {
+                        reason = "驱动重定位表 (.reloc) 缺失或越界，文件已损坏";
+                        return false;
+                    }
+                    uint blkSz = BitConverter.ToUInt32(data, relocRaw + 4);
+                    if (blkSz < 8 || blkSz > relocSz)
+                    {
+                        reason = "驱动重定位表 (.reloc) 首块损坏（疑似尾部零填充损坏）";
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        public static bool ValidatePe64FileIntegrity(string filePath, out string reason)
+        {
+            reason = "";
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            {
+                reason = "文件不存在";
+                return false;
+            }
+            try
+            {
+                byte[] data = File.ReadAllBytes(filePath);
+                return ValidatePe64Integrity(data, out reason);
+            }
+            catch (Exception ex)
+            {
+                reason = "读取文件失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        private static bool TryReadPeHeaderFingerprint(string filePath, out PeHeaderFingerprint fp)
+        {
+            fp = new PeHeaderFingerprint();
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                return false;
+            try
+            {
+                byte[] hdr = new byte[4096];
+                int read = 0;
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    read = fs.Read(hdr, 0, hdr.Length);
+                }
+                if (read < 0x100 || hdr[0] != 'M' || hdr[1] != 'Z') return false;
+                int peOff = BitConverter.ToInt32(hdr, 0x3C);
+                if (peOff <= 0 || peOff + 24 + 64 > read) return false;
+                if (hdr[peOff] != 'P' || hdr[peOff + 1] != 'E' || hdr[peOff + 2] != 0 || hdr[peOff + 3] != 0)
+                    return false;
+                int optOff = peOff + 24;
+                if (BitConverter.ToUInt16(hdr, optOff) != 0x20B) return false;
+                fp.TimeDateStamp = BitConverter.ToUInt32(hdr, peOff + 8);
+                fp.SizeOfCode = BitConverter.ToUInt32(hdr, optOff + 4);
+                fp.AddressOfEntryPoint = BitConverter.ToUInt32(hdr, optOff + 16);
+                fp.SizeOfImage = BitConverter.ToUInt32(hdr, optOff + 56);
+                return fp.TimeDateStamp != 0 && fp.SizeOfCode > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // ==================== Atomic Driver File Write / Replace Helpers ====================
+        private static void CleanupStaleTempFiles(string parentDir)
+        {
+            if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir)) return;
+            try
+            {
+                string[] tmps = Directory.GetFiles(parentDir, "amdxcffx64.novafsr.*.tmp");
+                for (int i = 0; i < tmps.Length; i++)
+                {
+                    try { File.Delete(tmps[i]); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static string CreateSiblingTempFile(string targetPath, out string origDirSddl, out bool dirSddlModified)
+        {
+            string parentDir = Path.GetDirectoryName(targetPath);
+            if (string.IsNullOrWhiteSpace(parentDir))
+                throw new InvalidOperationException("无法确定目标目录：" + targetPath);
+
+            origDirSddl = "";
+            dirSddlModified = false;
+            string tmpPath = Path.Combine(parentDir, "amdxcffx64.novafsr." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
+
+            try
+            {
+                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Flush();
+                }
+                return tmpPath;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                origDirSddl = NativeWin32.CaptureFileSddl(parentDir);
+                dirSddlModified = true;
+                NativeWin32.GrantTemporaryAdminDirWrite(parentDir);
+                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Flush();
+                }
+                return tmpPath;
+            }
+        }
+
+        private static void WriteBytesAtomicallyToDriverFile(
+            string targetPath,
+            byte[] bytes,
+            bool recomputePeCheckSum,
+            string restoreFileSddl,
+            Func<string, string> preReplaceTempValidator,
+            out string actualSha256)
+        {
+            actualSha256 = "";
+            string parentDir = Path.GetDirectoryName(targetPath);
+            FileAttributes origAttrs = File.Exists(targetPath) ? File.GetAttributes(targetPath) : FileAttributes.Normal;
+            if (string.IsNullOrWhiteSpace(restoreFileSddl) && File.Exists(targetPath))
+            {
+                try { restoreFileSddl = NativeWin32.CaptureFileSddl(targetPath); } catch { }
+            }
+
+            string origDirSddl = "";
+            bool dirSddlModified = false;
+            bool fileSddlModified = false;
+            string tmpPath = "";
+            try
+            {
+                tmpPath = CreateSiblingTempFile(targetPath, out origDirSddl, out dirSddlModified);
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    if (recomputePeCheckSum)
+                    {
+                        int csOff;
+                        uint newCs;
+                        if (NativeWin32.TryComputePeCheckSum(fs, out csOff, out newCs))
+                        {
+                            byte[] csBytes = BitConverter.GetBytes(newCs);
+                            fs.Seek(csOff, SeekOrigin.Begin);
+                            fs.Write(csBytes, 0, 4);
+                        }
+                    }
+                    fs.Flush(true);
+                }
+
+                long expectedLen = bytes.LongLength;
+                if (new FileInfo(tmpPath).Length != expectedLen)
+                    throw new IOException("临时驱动文件写入长度校验失败。");
+
+                if (preReplaceTempValidator != null)
+                {
+                    string vErr = preReplaceTempValidator(tmpPath);
+                    if (!string.IsNullOrEmpty(vErr))
+                        throw new InvalidDataException(vErr);
+                }
+
+                actualSha256 = ComputeSha256(tmpPath);
+
+                NativeWin32.GrantTemporaryAdminFullControl(targetPath);
+                fileSddlModified = true;
+                if ((origAttrs & FileAttributes.ReadOnly) != 0)
+                    File.SetAttributes(targetPath, origAttrs & ~FileAttributes.ReadOnly);
+
+                NativeWin32.AtomicReplaceFile(tmpPath, targetPath);
+                tmpPath = "";
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tmpPath))
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+                CleanupStaleTempFiles(parentDir);
+
+                if (fileSddlModified && File.Exists(targetPath))
+                {
+                    try { File.SetAttributes(targetPath, origAttrs); } catch { }
+                    if (!string.IsNullOrWhiteSpace(restoreFileSddl))
+                    {
+                        try { NativeWin32.ApplyFileSddl(targetPath, restoreFileSddl); } catch { }
+                    }
+                }
+                if (dirSddlModified && !string.IsNullOrWhiteSpace(origDirSddl))
+                {
+                    try { NativeWin32.ApplyFileSddl(parentDir, origDirSddl); } catch { }
+                }
+            }
+        }
+
+        private static void CopyFileAtomicallyToDriverFile(
+            string targetPath,
+            string sourceFilePath,
+            string expectedSha256,
+            string restoreFileSddl)
+        {
+            string parentDir = Path.GetDirectoryName(targetPath);
+            FileAttributes origAttrs = File.Exists(targetPath) ? File.GetAttributes(targetPath) : FileAttributes.Normal;
+            if (string.IsNullOrWhiteSpace(restoreFileSddl) && File.Exists(targetPath))
+            {
+                try { restoreFileSddl = NativeWin32.CaptureFileSddl(targetPath); } catch { }
+            }
+
+            long expectedLen = new FileInfo(sourceFilePath).Length;
+            string origDirSddl = "";
+            bool dirSddlModified = false;
+            bool fileSddlModified = false;
+            string tmpPath = "";
+            try
+            {
+                tmpPath = CreateSiblingTempFile(targetPath, out origDirSddl, out dirSddlModified);
+                byte[] buffer = new byte[1024 * 1024];
+                using (var src = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    int bytesRead;
+                    while ((bytesRead = src.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        dst.Write(buffer, 0, bytesRead);
+                    }
+                    dst.Flush(true);
+                }
+
+                if (new FileInfo(tmpPath).Length != expectedLen)
+                    throw new IOException("临时恢复文件写入长度不完整，已中止替换。");
+
+                string tmpSha = ComputeSha256(tmpPath);
+                if (!string.IsNullOrWhiteSpace(expectedSha256) &&
+                    !string.Equals(tmpSha, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException("临时恢复文件 SHA256 校验不一致，已中止替换。");
+                }
+
+                NativeWin32.GrantTemporaryAdminFullControl(targetPath);
+                fileSddlModified = true;
+                if ((origAttrs & FileAttributes.ReadOnly) != 0)
+                    File.SetAttributes(targetPath, origAttrs & ~FileAttributes.ReadOnly);
+
+                NativeWin32.AtomicReplaceFile(tmpPath, targetPath);
+                tmpPath = "";
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tmpPath))
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+                CleanupStaleTempFiles(parentDir);
+
+                if (fileSddlModified && File.Exists(targetPath))
+                {
+                    try { File.SetAttributes(targetPath, origAttrs); } catch { }
+                    if (!string.IsNullOrWhiteSpace(restoreFileSddl))
+                    {
+                        try { NativeWin32.ApplyFileSddl(targetPath, restoreFileSddl); } catch { }
+                    }
+                }
+                if (dirSddlModified && !string.IsNullOrWhiteSpace(origDirSddl))
+                {
+                    try { NativeWin32.ApplyFileSddl(parentDir, origDirSddl); } catch { }
+                }
+            }
+        }
+
+        private static void WriteBackupAtomically(string srcPath, string destPath, string expectedSha256)
+        {
+            string dir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmpPath = destPath + "." + Guid.NewGuid().ToString("N").Substring(0, 6) + ".tmp";
+            try
+            {
+                byte[] buffer = new byte[1024 * 1024];
+                using (var src = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    int bytesRead;
+                    while ((bytesRead = src.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        dst.Write(buffer, 0, bytesRead);
+                    }
+                    dst.Flush(true);
+                }
+                string tmpSha = ComputeSha256(tmpPath);
+                if (!string.Equals(tmpSha, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("创建原版备份后 SHA256 校验失败。");
+                NativeWin32.AtomicReplaceFile(tmpPath, destPath);
+                tmpPath = "";
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tmpPath))
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+            }
+        }
+
         public static PatchScanResult ScanAmdxcffx(string filePath, string cybomanArch = null, string cybomanSkipReason = null)
         {
             if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
@@ -2541,6 +3037,16 @@ namespace NovaFSR
             try
             {
                 byte[] data = File.ReadAllBytes(filePath);
+                string corruptReason;
+                if (!ValidatePe64Integrity(data, out corruptReason))
+                {
+                    return new PatchScanResult
+                    {
+                        State = PatchScanState.Corrupted,
+                        Message = corruptReason
+                    };
+                }
+
                 var execSections = GetExecutableSections(data);
                 if (execSections.Count == 0)
                 {
@@ -2944,18 +3450,26 @@ namespace NovaFSR
                 applyCustomRatio ? effectiveRatio : 1.5f, out inPlace, out moved, out refs, out err);
             if (patched == null) return OperationResult.Fail(err);
 
-            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            string tmpSha;
+            try
             {
-                fs.SetLength(patched.Length);
-                fs.Seek(0, SeekOrigin.Begin);
-                fs.Write(patched, 0, patched.Length);
-                int csOff; uint newCs;
-                if (NativeWin32.TryComputePeCheckSum(fs, out csOff, out newCs))
-                {
-                    fs.Seek(csOff, SeekOrigin.Begin);
-                    fs.Write(BitConverter.GetBytes(newCs), 0, 4);
-                }
-                fs.Flush(true);
+                WriteBytesAtomicallyToDriverFile(
+                    filePath,
+                    patched,
+                    true,
+                    null,
+                    tmpPath =>
+                    {
+                        string integrityErr;
+                        if (!ValidatePe64FileIntegrity(tmpPath, out integrityErr))
+                            return "临时补丁文件 PE 完整性校验失败：" + integrityErr;
+                        return "";
+                    },
+                    out tmpSha);
+            }
+            catch (Exception ex)
+            {
+                return OperationResult.Fail("写入测试副本失败：" + ex.Message);
             }
 
             var post = ScanAmdxcffx(filePath, cybomanArch, null);
@@ -3010,22 +3524,50 @@ namespace NovaFSR
                 }
                 return OperationResult.Fail("检测到驱动文件当前已处于补丁状态，但未找到本工具的原版备份文件。请先找回原备份目录，或覆盖安装官方 AMD 驱动后再启用。");
             }
+            if (scan.State == PatchScanState.Corrupted)
+                return OperationResult.Fail("检测到当前 amdxcffx64.dll 文件不完整或已损坏，已阻止写入补丁与覆盖备份。\n\n请先点击「一键修复损坏驱动」或覆盖安装官方 AMD 驱动。\n详情：" + scan.Message);
             if (scan.State != PatchScanState.OriginalPatchable)
                 return OperationResult.Fail("无法应用补丁：" + scan.Message);
 
-            // 3. Verify original signature & compute SHA256
+            // 3. Anti-pollution gate: refuse missing FileVersion or unsigned DLL when a signed original backup exists
+            string rawFileVer = "";
+            try { rawFileVer = FileVersionInfo.GetVersionInfo(targetPath).FileVersion ?? ""; } catch { }
+            if (IsMissingVersionString(rawFileVer))
+            {
+                return OperationResult.Fail("检测到当前 amdxcffx64.dll 缺少版本信息（疑似截断或已损坏），已阻止将其存为原版备份与写入补丁。请先点击「一键修复损坏驱动」或重装官方 AMD 驱动。");
+            }
+            var origSig = NativeWin32.VerifyFileSignature(targetPath);
+            if (!origSig.IsValid)
+            {
+                string existingSignedBackup = FindMatchingSignedOriginalBackup(targetPath);
+                if (!string.IsNullOrEmpty(existingSignedBackup))
+                {
+                    return OperationResult.Fail("检测到当前 amdxcffx64.dll 数字签名无效，且本机已保留匹配的官方 WHQL 签名原版备份。为避免坏文件污染备份，已阻止写入补丁，请先恢复/修复至官方原版后再启用。");
+                }
+            }
+
             string origSha = ComputeSha256(targetPath);
-            string fileVer = FileVersionInfo.GetVersionInfo(targetPath).FileVersion ?? "unknown";
+            string fileVer = rawFileVer.Trim();
             string safeVer = Regex.Replace(fileVer, @"[^0-9A-Za-z._-]", "_");
             string backupFileName = string.Format("amdxcffx64.{0}.{1}.orig.dll", safeVer, origSha.Substring(0, 16));
             string backupRelPath = Path.Combine("backups", backupFileName);
             string backupFullPath = Path.Combine(BackupDir, backupFileName);
 
-            // 4. Create & verify backup before touching DriverStore (primary in %ProgramData%\NovaFSR\backups, mirrored to exe-local backups)
+            // 4. Create & verify backup atomically before touching DriverStore (primary in %ProgramData%\NovaFSR\backups, mirrored to exe-local backups)
             Directory.CreateDirectory(BackupDir);
             if (!File.Exists(backupFullPath))
             {
-                File.Copy(targetPath, backupFullPath, false);
+                try { WriteBackupAtomically(targetPath, backupFullPath, origSha); }
+                catch (Exception ex) { return OperationResult.Fail("创建原版驱动备份失败：" + ex.Message); }
+            }
+            else
+            {
+                string bIntegrityErr;
+                if (!ValidatePe64FileIntegrity(backupFullPath, out bIntegrityErr))
+                {
+                    try { WriteBackupAtomically(targetPath, backupFullPath, origSha); }
+                    catch (Exception ex) { return OperationResult.Fail("已有备份损坏且重新备份失败：" + ex.Message); }
+                }
             }
             string backupSha = ComputeSha256(backupFullPath);
             if (!string.Equals(backupSha, origSha, StringComparison.OrdinalIgnoreCase))
@@ -3040,7 +3582,7 @@ namespace NovaFSR
                 {
                     Directory.CreateDirectory(LegacyBackupDir);
                     if (!File.Exists(legacyBackupFull))
-                        File.Copy(backupFullPath, legacyBackupFull, false);
+                        WriteBackupAtomically(backupFullPath, legacyBackupFull, origSha);
                 }
             }
             catch { }
@@ -3109,66 +3651,67 @@ namespace NovaFSR
             }
             SaveState(state);
 
-            // 7. Write patched buffer + recompute PE CheckSum
-            bool wrote = false;
-            FileAttributes origAttrs = File.GetAttributes(targetPath);
+            // 7. Write patched buffer atomically to sibling temp file, validate BEFORE atomic replace, then recompute & verify
+            string newSha = "";
+            bool replaced = false;
+            bool tempValidationFailed = false;
+            string validationFailReason = "";
             try
             {
-                NativeWin32.GrantTemporaryAdminFullControl(targetPath);
-                if ((origAttrs & FileAttributes.ReadOnly) != 0)
-                    File.SetAttributes(targetPath, origAttrs & ~FileAttributes.ReadOnly);
-
-                using (var fs = new FileStream(targetPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-                {
-                    fs.SetLength(patchedBytes.Length);
-                    fs.Seek(0, SeekOrigin.Begin);
-                    fs.Write(patchedBytes, 0, patchedBytes.Length);
-
-                    int csOff;
-                    uint newCs;
-                    if (NativeWin32.TryComputePeCheckSum(fs, out csOff, out newCs))
+                WriteBytesAtomicallyToDriverFile(
+                    targetPath,
+                    patchedBytes,
+                    true,
+                    origSddl,
+                    tmpPath =>
                     {
-                        byte[] csBytes = BitConverter.GetBytes(newCs);
-                        fs.Seek(csOff, SeekOrigin.Begin);
-                        fs.Write(csBytes, 0, 4);
-                    }
-
-                    fs.Flush(true);
-                    wrote = true;
-                }
+                        string integrityErr;
+                        if (!ValidatePe64FileIntegrity(tmpPath, out integrityErr))
+                        {
+                            tempValidationFailed = true;
+                            validationFailReason = "补丁临时文件 PE 完整性校验失败：" + integrityErr;
+                            return validationFailReason;
+                        }
+                        var tmpScan = ScanAmdxcffx(tmpPath, targetArch, skipReason);
+                        bool tmpCrashOk = !applyCrashFix || (tmpScan.CrashFix != null && tmpScan.CrashFix.AlreadyPatched);
+                        bool tmpLiteOk = !applyLiteModel || (tmpScan.LiteModel != null && tmpScan.LiteModel.AlreadyPatched);
+                        bool tmpCyboOk = !applyCybomanExact || (tmpScan.CybomanExact != null && tmpScan.CybomanExact.AlreadyPatched);
+                        bool tmpNaaOk = !applyCustomRatio || (tmpScan.QualityNativeAa != null && tmpScan.QualityNativeAa.AlreadyPatched && Math.Abs(tmpScan.QualityNativeAa.ActiveRatio - effectiveRatio) < 0.02f);
+                        if (tmpScan.State != PatchScanState.Patched || !tmpCrashOk || !tmpLiteOk || !tmpCyboOk || !tmpNaaOk)
+                        {
+                            tempValidationFailed = true;
+                            validationFailReason = "补丁临时文件写入后校验未通过，已中止替换（原驱动未被修改）。";
+                            return validationFailReason;
+                        }
+                        return "";
+                    },
+                    out newSha);
+                replaced = true;
             }
             catch (Exception ex)
             {
-                if (!wrote)
+                if (!replaced)
                 {
                     state.PendingRecovery = false;
                     state.BootTaskArmed = false;
                     SaveState(state);
                     DisarmBootRecoveryTask();
                 }
-                return OperationResult.Fail("写入补丁失败：" + ex.Message, NativeWin32.GetLockingProcesses(targetPath));
-            }
-            finally
-            {
-                try { File.SetAttributes(targetPath, origAttrs); } catch { }
-                try { NativeWin32.ApplyFileSddl(targetPath, origSddl); } catch { }
+                if (tempValidationFailed)
+                    return OperationResult.Fail(validationFailReason);
+                return OperationResult.Fail("写入补丁失败（原驱动未受影响）：" + ex.Message, NativeWin32.GetLockingProcesses(targetPath));
             }
 
-            // 8. Verify post-patch hash and bytes (P2, P3, P4/P5, P6)
-            string newSha = ComputeSha256(targetPath);
-            var postScan = ScanAmdxcffx(targetPath, targetArch, skipReason);
-            bool crashFixOk = !applyCrashFix || (postScan.CrashFix != null && postScan.CrashFix.AlreadyPatched);
-            bool liteModelOk = !applyLiteModel || (postScan.LiteModel != null && postScan.LiteModel.AlreadyPatched);
-            bool cyboOk = !applyCybomanExact || (postScan.CybomanExact != null && postScan.CybomanExact.AlreadyPatched);
-            bool naaOk = !applyCustomRatio || (postScan.QualityNativeAa != null && postScan.QualityNativeAa.AlreadyPatched && Math.Abs(postScan.QualityNativeAa.ActiveRatio - effectiveRatio) < 0.02f);
-            if (string.Equals(newSha, origSha, StringComparison.OrdinalIgnoreCase) ||
-                postScan.State != PatchScanState.Patched || !crashFixOk || !liteModelOk || !cyboOk || !naaOk)
+            // 8. Final post-replace sanity check
+            string finalSha = ComputeSha256(targetPath);
+            if (string.Equals(finalSha, origSha, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(finalSha, newSha, StringComparison.OrdinalIgnoreCase))
             {
                 RestoreOriginal(false);
-                return OperationResult.Fail("补丁写入后校验未通过，已自动回滚至官方原版。");
+                return OperationResult.Fail("补丁替换后哈希核验未通过，已自动回滚至官方原版。");
             }
 
-            state.PatchedSha256 = newSha;
+            state.PatchedSha256 = finalSha;
             SaveState(state);
             AppendLog("guard.log", string.Format("Applied patch P2=0x{0:X}, P3_CrashFix={1}, P4_Fsr4Lite={2}, P5_CybomanExact={3}({4},inPlace={5},moved={6},refs={7}), P6_QualityRatio={8:0.0}x -> {9} | BootTask={10}",
                 scan.PatchOffset, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch, cyboInPlace, cyboMoved, cyboRefs, applyCustomRatio ? effectiveRatio : 1.5f, targetPath, state.BootTaskArmed));
@@ -3194,14 +3737,25 @@ namespace NovaFSR
             if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath))
                 return false;
 
+            if (gpu.Scan != null && gpu.Scan.State == PatchScanState.Corrupted)
+                return !string.IsNullOrEmpty(FindMatchingSignedOriginalBackup(gpu.AmdxcffxPath));
+
             var state = LoadState();
             if (state != null && !string.IsNullOrWhiteSpace(state.TargetPath))
             {
                 string bp = ResolveBackupPath(state.BackupRelPath);
-                if (!string.IsNullOrEmpty(bp) && File.Exists(bp))
+                string integrityErr;
+                if (!string.IsNullOrEmpty(bp) && File.Exists(bp) && ValidatePe64FileIntegrity(bp, out integrityErr))
                     return true;
             }
             return !string.IsNullOrEmpty(FindMatchingSignedOriginalBackup(gpu.AmdxcffxPath));
+        }
+
+        public static string FindRepairableBackupFor(AmdGpuInfo gpu)
+        {
+            if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath))
+                return "";
+            return FindMatchingSignedOriginalBackup(gpu.AmdxcffxPath);
         }
 
         private static string TryReadBootTaskExeDir()
@@ -3306,7 +3860,7 @@ namespace NovaFSR
             return result;
         }
 
-        private static bool IsValidSignedOriginalCandidate(string candidatePath, string targetVer, string safeVer, bool allowPlainName)
+        private static bool IsValidSignedOriginalCandidate(string candidatePath, string targetVer, string safeVer, bool allowPlainName, bool requireVerMatch)
         {
             try
             {
@@ -3314,14 +3868,24 @@ namespace NovaFSR
                     return false;
 
                 string fname = Path.GetFileName(candidatePath) ?? "";
-                string fVer = FileVersionInfo.GetVersionInfo(candidatePath).FileVersion ?? "";
-                bool verMatch = !string.IsNullOrWhiteSpace(targetVer) &&
-                    string.Equals(fVer, targetVer, StringComparison.OrdinalIgnoreCase);
+                string fVer = "";
+                try { fVer = FileVersionInfo.GetVersionInfo(candidatePath).FileVersion ?? ""; } catch { }
+                if (IsMissingVersionString(fVer)) return false;
 
-                if (!verMatch && !allowPlainName && !string.IsNullOrWhiteSpace(safeVer))
-                    verMatch = fname.IndexOf("." + safeVer + ".", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (requireVerMatch)
+                {
+                    bool verMatch = !string.IsNullOrWhiteSpace(targetVer) &&
+                        string.Equals(fVer, targetVer, StringComparison.OrdinalIgnoreCase);
 
-                if (!verMatch) return false;
+                    if (!verMatch && !allowPlainName && !string.IsNullOrWhiteSpace(safeVer))
+                        verMatch = fname.IndexOf("." + safeVer + ".", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    if (!verMatch) return false;
+                }
+
+                string integrityErr;
+                if (!ValidatePe64FileIntegrity(candidatePath, out integrityErr))
+                    return false;
 
                 var sig = NativeWin32.VerifyFileSignature(candidatePath);
                 if (!sig.IsValid) return false;
@@ -3341,74 +3905,241 @@ namespace NovaFSR
             if (!Directory.Exists(amdRoot)) return "";
 
             var found = new List<string>();
-            SearchAmdCacheRecursive(amdRoot, 0, 7, targetVer, safeVer, found);
+            SearchAmdCacheRecursive(amdRoot, 0, 7, targetVer, safeVer, true, null, found);
             if (found.Count == 0) return "";
             return found[0];
         }
 
-        private static void SearchAmdCacheRecursive(string dir, int depth, int maxDepth, string targetVer, string safeVer, List<string> found)
+        private static void SearchAmdCacheRecursive(
+            string dir, int depth, int maxDepth,
+            string targetVer, string safeVer, bool requireVerMatch,
+            PeHeaderFingerprint? fingerprintFilter, List<string> found)
         {
             if (depth > maxDepth || found.Count > 0) return;
             try
             {
                 string direct = Path.Combine(dir, "amdxcffx64.dll");
-                if (File.Exists(direct) && IsValidSignedOriginalCandidate(direct, targetVer, safeVer, allowPlainName: true))
+                if (File.Exists(direct))
                 {
-                    found.Add(direct);
-                    return;
+                    bool fpOk = true;
+                    if (fingerprintFilter.HasValue)
+                    {
+                        PeHeaderFingerprint cfp;
+                        fpOk = TryReadPeHeaderFingerprint(direct, out cfp) &&
+                               cfp.TimeDateStamp == fingerprintFilter.Value.TimeDateStamp &&
+                               cfp.SizeOfCode == fingerprintFilter.Value.SizeOfCode &&
+                               cfp.AddressOfEntryPoint == fingerprintFilter.Value.AddressOfEntryPoint;
+                    }
+                    if (fpOk && IsValidSignedOriginalCandidate(direct, targetVer, safeVer, allowPlainName: true, requireVerMatch: requireVerMatch))
+                    {
+                        found.Add(direct);
+                        return;
+                    }
                 }
 
                 foreach (string sub in Directory.GetDirectories(dir))
                 {
                     if (found.Count > 0) return;
                     if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
-                    SearchAmdCacheRecursive(sub, depth + 1, maxDepth, targetVer, safeVer, found);
+                    SearchAmdCacheRecursive(sub, depth + 1, maxDepth, targetVer, safeVer, requireVerMatch, fingerprintFilter, found);
                 }
             }
             catch { }
         }
 
-        private static string FindMatchingSignedOriginalBackup(string targetDllPath)
+        private static string PickNewestFile(List<string> files)
+        {
+            if (files == null || files.Count == 0) return "";
+            string best = files[0];
+            DateTime bestTime = File.GetLastWriteTimeUtc(best);
+            for (int i = 1; i < files.Count; i++)
+            {
+                DateTime t = File.GetLastWriteTimeUtc(files[i]);
+                if (t > bestTime)
+                {
+                    best = files[i];
+                    bestTime = t;
+                }
+            }
+            return best;
+        }
+
+        public static string FindMatchingSignedOriginalBackup(string targetDllPath)
         {
             if (string.IsNullOrWhiteSpace(targetDllPath) || !File.Exists(targetDllPath))
                 return "";
 
             string targetVer = "";
             try { targetVer = FileVersionInfo.GetVersionInfo(targetDllPath).FileVersion ?? ""; } catch { }
+            if (IsMissingVersionString(targetVer)) targetVer = "";
             string safeVer = Regex.Replace(targetVer, @"[^0-9A-Za-z._-]", "_");
 
-            var matched = new List<string>();
-            foreach (string fullDir in CollectCandidateBackupDirs())
+            var candidateDirs = CollectCandidateBackupDirs();
+
+            // Pass 1: exact FileVersion match (when target DLL still has a readable version resource)
+            if (!string.IsNullOrWhiteSpace(targetVer))
             {
+                var matched = new List<string>();
+                foreach (string fullDir in candidateDirs)
+                {
+                    string[] files;
+                    try { files = Directory.GetFiles(fullDir, "amdxcffx64.*.orig.dll"); }
+                    catch { continue; }
+
+                    foreach (string f in files)
+                    {
+                        if (IsValidSignedOriginalCandidate(f, targetVer, safeVer, allowPlainName: false, requireVerMatch: true))
+                            matched.Add(f);
+                    }
+                }
+                if (matched.Count > 0) return PickNewestFile(matched);
+
+                string cachedMatch = FindSignedOriginalInAmdInstallerCache(targetVer, safeVer);
+                if (!string.IsNullOrEmpty(cachedMatch)) return cachedMatch;
+            }
+
+            // Pass 2: PE header fingerprint match (recovers truncated/zero-tailed DLLs whose .rsrc FileVersion is lost!)
+            PeHeaderFingerprint targetFp;
+            bool hasTargetFp = TryReadPeHeaderFingerprint(targetDllPath, out targetFp);
+            if (hasTargetFp)
+            {
+                var fpMatched = new List<string>();
+                foreach (string fullDir in candidateDirs)
+                {
+                    string[] files;
+                    try { files = Directory.GetFiles(fullDir, "amdxcffx64.*.orig.dll"); }
+                    catch { continue; }
+
+                    foreach (string f in files)
+                    {
+                        PeHeaderFingerprint cfp;
+                        if (!TryReadPeHeaderFingerprint(f, out cfp)) continue;
+                        if (cfp.TimeDateStamp != targetFp.TimeDateStamp ||
+                            cfp.SizeOfCode != targetFp.SizeOfCode ||
+                            cfp.AddressOfEntryPoint != targetFp.AddressOfEntryPoint)
+                            continue;
+                        if (IsValidSignedOriginalCandidate(f, "", "", allowPlainName: false, requireVerMatch: false))
+                            fpMatched.Add(f);
+                    }
+                }
+                if (fpMatched.Count > 0) return PickNewestFile(fpMatched);
+
+                string amdRoot = @"C:\AMD";
+                if (Directory.Exists(amdRoot))
+                {
+                    var foundFp = new List<string>();
+                    SearchAmdCacheRecursive(amdRoot, 0, 7, "", "", false, targetFp, foundFp);
+                    if (foundFp.Count > 0) return foundFp[0];
+                }
+            }
+
+            // Pass 3: if target header itself is completely unreadable/empty (< 0x400), accept only if backup dirs have a unique version
+            string targetIntegrityErr;
+            if (!hasTargetFp && !ValidatePe64FileIntegrity(targetDllPath, out targetIntegrityErr))
+            {
+                var validAll = new List<string>();
+                var distinctVers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string fullDir in candidateDirs)
+                {
+                    string[] files;
+                    try { files = Directory.GetFiles(fullDir, "amdxcffx64.*.orig.dll"); }
+                    catch { continue; }
+
+                    foreach (string f in files)
+                    {
+                        if (IsValidSignedOriginalCandidate(f, "", "", allowPlainName: false, requireVerMatch: false))
+                        {
+                            string fv = "";
+                            try { fv = (FileVersionInfo.GetVersionInfo(f).FileVersion ?? "").Trim(); } catch { }
+                            if (!string.IsNullOrEmpty(fv)) distinctVers.Add(fv);
+                            validAll.Add(f);
+                        }
+                    }
+                }
+                if (distinctVers.Count == 1 && validAll.Count > 0)
+                    return PickNewestFile(validAll);
+            }
+
+            return "";
+        }
+
+        public static int CleanupCorruptedBackups()
+        {
+            int removed = 0;
+            string[] dirs = new[] { BackupDir, LegacyBackupDir };
+            var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string dir in dirs)
+            {
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+                string fullDir;
+                try { fullDir = Path.GetFullPath(dir).TrimEnd('\\'); } catch { continue; }
+                if (!seenDirs.Add(fullDir)) continue;
+
                 string[] files;
                 try { files = Directory.GetFiles(fullDir, "amdxcffx64.*.orig.dll"); }
                 catch { continue; }
 
                 foreach (string f in files)
                 {
-                    if (IsValidSignedOriginalCandidate(f, targetVer, safeVer, allowPlainName: false))
-                        matched.Add(f);
-                }
-            }
-
-            if (matched.Count > 0)
-            {
-                string best = matched[0];
-                DateTime bestTime = File.GetLastWriteTimeUtc(best);
-                for (int i = 1; i < matched.Count; i++)
-                {
-                    DateTime t = File.GetLastWriteTimeUtc(matched[i]);
-                    if (t > bestTime)
+                    try
                     {
-                        best = matched[i];
-                        bestTime = t;
+                        string fname = Path.GetFileName(f) ?? "";
+                        string integrityErr;
+                        bool corrupted = !ValidatePe64FileIntegrity(f, out integrityErr);
+                        bool unknownUnsigned = fname.IndexOf(".unknown.", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                               !NativeWin32.VerifyFileSignature(f).IsValid;
+                        if (corrupted || unknownUnsigned)
+                        {
+                            File.Delete(f);
+                            removed++;
+                            AppendLog("guard.log", "Cleaned corrupted/unknown backup: " + f +
+                                (corrupted ? (" (" + integrityErr + ")") : " (unknown & unsigned)"));
+                        }
                     }
+                    catch { }
                 }
-                return best;
+            }
+            return removed;
+        }
+
+        public static OperationResult RepairCorruptedDriver(AmdGpuInfo gpu, int maxRetrySeconds = 3)
+        {
+            if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath) || !File.Exists(gpu.AmdxcffxPath))
+                return OperationResult.Fail("未定位到目标显卡的 amdxcffx64.dll。");
+            if (!NativeWin32.IsAdministrator())
+                return OperationResult.Fail("需要管理员权限才能修复驱动文件。");
+
+            string targetPath = Path.GetFullPath(gpu.AmdxcffxPath);
+            string backupFull = FindMatchingSignedOriginalBackup(targetPath);
+            if (string.IsNullOrEmpty(backupFull) || !File.Exists(backupFull))
+            {
+                return OperationResult.Fail(
+                    "未在本机备份目录或 C:\\AMD 安装缓存中找到与该显卡匹配的 WHQL 签名原版驱动。\n\n" +
+                    "解决方法：\n" +
+                    "1. 点击「手动选择原版备份」，选择一份官方原版 amdxcffx64.dll；\n" +
+                    "2. 或重新运行 AMD 官方驱动安装包覆盖/修复安装（推荐）。");
             }
 
-            // Ultimate rescue: check C:\AMD official installer extraction cache for an exact-version WHQL-signed amdxcffx64.dll
-            return FindSignedOriginalInAmdInstallerCache(targetVer, safeVer);
+            string label = backupFull.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
+                ? "本机 C:\\AMD 官方安装缓存"
+                : "本地 WHQL 签名原版备份";
+            int cleaned = 0;
+            var res = ExecuteFallbackRestoreWithBackup("guard.log", targetPath, backupFull, maxRetrySeconds, label, out cleaned);
+            if (!res.Success)
+                return res;
+
+            var postSig = NativeWin32.VerifyFileSignature(targetPath);
+            var postScan = ScanAmdxcffx(targetPath);
+            if (!postSig.IsValid || postScan.State != PatchScanState.OriginalPatchable)
+            {
+                return OperationResult.Fail("修复写回后校验未达到官方原版状态（签名：" + postSig.StatusText + "，扫描：" + postScan.State + "），请覆盖安装官方 AMD 驱动。");
+            }
+
+            if (cleaned > 0)
+            {
+                return OperationResult.Ok(res.Message + string.Format("\n同时已自动清理 {0} 个已损坏/无效的旧备份文件。", cleaned));
+            }
+            return res;
         }
 
         public static OperationResult RestoreFromManualBackupFile(AmdGpuInfo gpu, string backupFilePath, int maxRetrySeconds = 3)
@@ -3435,15 +4166,34 @@ namespace NovaFSR
             if (!sig.IsValid)
                 return OperationResult.Fail("所选文件未通过官方数字签名校验（" + sig.StatusText + "），已拒绝写回。");
 
+            string bErr;
+            if (!ValidatePe64FileIntegrity(backupFilePath, out bErr))
+                return OperationResult.Fail("所选文件已损坏（" + bErr + "），已拒绝写回。");
+
             var sc = ScanAmdxcffx(backupFilePath);
             if (sc.State != PatchScanState.OriginalPatchable)
                 return OperationResult.Fail("所选文件并非未修改的官方原版 amdxcffx64.dll，已拒绝写回。");
 
-            return ExecuteFallbackRestoreWithBackup("guard.log", targetPath, backupFilePath, maxRetrySeconds, "手动指定原版备份");
+            int unusedCleaned;
+            return ExecuteFallbackRestoreWithBackup("guard.log", targetPath, backupFilePath, maxRetrySeconds, "手动指定原版备份", out unusedCleaned);
         }
 
         private static OperationResult ExecuteFallbackRestoreWithBackup(string logName, string targetPath, string backupFull, int maxRetrySeconds, string sourceLabel)
         {
+            int unusedCleaned;
+            return ExecuteFallbackRestoreWithBackup(logName, targetPath, backupFull, maxRetrySeconds, sourceLabel, out unusedCleaned);
+        }
+
+        private static OperationResult ExecuteFallbackRestoreWithBackup(string logName, string targetPath, string backupFull, int maxRetrySeconds, string sourceLabel, out int cleanedBackups)
+        {
+            cleanedBackups = 0;
+            string bErr;
+            if (!ValidatePe64FileIntegrity(backupFull, out bErr))
+            {
+                AppendLog(logName, "Fallback restore aborted: backup corrupted: " + backupFull + " (" + bErr + ")");
+                return OperationResult.Fail("所选原版备份自身已损坏（" + bErr + "），已拒绝写回。");
+            }
+
             string fallbackSddl = "";
             try { fallbackSddl = NativeWin32.CaptureFileSddl(targetPath); } catch { }
 
@@ -3463,7 +4213,7 @@ namespace NovaFSR
             string expectedSha = ComputeSha256(backupFull);
             try
             {
-                RestoreFileBytesAndSddl(targetPath, backupFull, fallbackSddl);
+                RestoreFileBytesAndSddl(targetPath, backupFull, fallbackSddl, expectedSha);
             }
             catch (Exception ex)
             {
@@ -3479,7 +4229,32 @@ namespace NovaFSR
             }
 
             var restoredSig = NativeWin32.VerifyFileSignature(targetPath);
+            try
+            {
+                var st = LoadState();
+                if (st != null)
+                {
+                    st.PendingRecovery = false;
+                    st.BootTaskArmed = false;
+                    st.PatchedSha256 = "";
+                    st.OriginalSha256 = expectedSha;
+                    st.TargetPath = targetPath;
+                    try
+                    {
+                        string fv = FileVersionInfo.GetVersionInfo(targetPath).FileVersion ?? "";
+                        if (!IsMissingVersionString(fv)) st.FileVersion = fv;
+                    }
+                    catch { }
+                    if (string.Equals(Path.GetDirectoryName(backupFull), BackupDir, StringComparison.OrdinalIgnoreCase))
+                        st.BackupRelPath = Path.Combine("backups", Path.GetFileName(backupFull));
+                    else
+                        st.BackupRelPath = backupFull;
+                    SaveState(st);
+                }
+            }
+            catch { }
             DisarmBootRecoveryTask();
+            cleanedBackups = CleanupCorruptedBackups();
             string msg = restoredSig.IsValid
                 ? "已通过" + sourceLabel + "恢复官方原版驱动（SHA256 与 WHQL 数字签名双重校验通过）。"
                 : "已通过" + sourceLabel + "恢复原版字节（SHA256 校验通过；签名状态：" + restoredSig.StatusText + "）。";
@@ -3489,23 +4264,25 @@ namespace NovaFSR
 
         private static OperationResult TryRestoreFromDiscoveredBackup(string logName, List<AmdGpuInfo> activeGpus, int maxRetrySeconds)
         {
-            AmdGpuInfo patchedGpu = null;
+            AmdGpuInfo brokenOrPatchedGpu = null;
             foreach (var g in activeGpus)
             {
-                if (g.Scan != null && g.Scan.State == PatchScanState.Patched && !string.IsNullOrWhiteSpace(g.AmdxcffxPath))
+                if (g.Scan != null &&
+                    (g.Scan.State == PatchScanState.Patched || g.Scan.State == PatchScanState.Corrupted) &&
+                    !string.IsNullOrWhiteSpace(g.AmdxcffxPath))
                 {
-                    patchedGpu = g;
+                    brokenOrPatchedGpu = g;
                     break;
                 }
             }
 
-            if (patchedGpu == null)
+            if (brokenOrPatchedGpu == null)
             {
                 DisarmBootRecoveryTask();
                 return OperationResult.Ok("当前驱动文件已是官方原版，无需恢复（已清理残留保护状态）。");
             }
 
-            string targetPath = Path.GetFullPath(patchedGpu.AmdxcffxPath);
+            string targetPath = Path.GetFullPath(brokenOrPatchedGpu.AmdxcffxPath);
             string backupFull = FindMatchingSignedOriginalBackup(targetPath);
             if (string.IsNullOrEmpty(backupFull) || !File.Exists(backupFull))
             {
@@ -3598,6 +4375,22 @@ namespace NovaFSR
                 return OperationResult.Ok("旧驱动路径已不存在（可能已被驱动更新清理），已清理恢复状态。");
             }
 
+            string currentIntegrityErr;
+            bool currentIntact = ValidatePe64FileIntegrity(targetPath, out currentIntegrityErr);
+            if (!currentIntact)
+            {
+                AppendLog(logName, "Target DLL is corrupted: " + targetPath + " (" + currentIntegrityErr + "). Searching signed original backup...");
+                string rescueBackup = FindMatchingSignedOriginalBackup(targetPath);
+                if (!string.IsNullOrEmpty(rescueBackup))
+                {
+                    string rLabel = rescueBackup.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
+                        ? "本机 C:\\AMD 官方安装缓存"
+                        : "本地 WHQL 签名原版备份";
+                    return ExecuteFallbackRestoreWithBackup(logName, targetPath, rescueBackup, maxRetrySeconds, rLabel);
+                }
+                return OperationResult.Fail("当前驱动文件已损坏（" + currentIntegrityErr + "），且未找到匹配的 WHQL 签名原版备份。请重新运行官方 AMD 驱动安装包修复。");
+            }
+
             string currentSha = ComputeSha256(targetPath);
             if (string.Equals(currentSha, state.OriginalSha256, StringComparison.OrdinalIgnoreCase))
             {
@@ -3631,8 +4424,22 @@ namespace NovaFSR
             }
 
             string backupFull = ResolveBackupPath(state.BackupRelPath);
-            if (!File.Exists(backupFull))
-                return OperationResult.Fail("未找到原始备份文件：" + backupFull + "。请重新安装官方 AMD 驱动恢复。");
+            string backupIntegrityErr = "";
+            bool backupIntact = !string.IsNullOrEmpty(backupFull) && File.Exists(backupFull) &&
+                ValidatePe64FileIntegrity(backupFull, out backupIntegrityErr);
+            if (!backupIntact)
+            {
+                AppendLog(logName, "Recorded backup missing/corrupted: " + (backupFull ?? "") + " (" + backupIntegrityErr + "). Searching signed original backup...");
+                string rescueBackup = FindMatchingSignedOriginalBackup(targetPath);
+                if (!string.IsNullOrEmpty(rescueBackup))
+                {
+                    string rLabel = rescueBackup.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
+                        ? "本机 C:\\AMD 官方安装缓存"
+                        : "本地 WHQL 签名原版备份";
+                    return ExecuteFallbackRestoreWithBackup(logName, targetPath, rescueBackup, maxRetrySeconds, rLabel);
+                }
+                return OperationResult.Fail("未找到可用的原始备份文件：" + (backupFull ?? "") + "。请重新安装官方 AMD 驱动恢复。");
+            }
 
             string backupSha = ComputeSha256(backupFull);
             if (!string.Equals(backupSha, state.OriginalSha256, StringComparison.OrdinalIgnoreCase))
@@ -3654,7 +4461,7 @@ namespace NovaFSR
 
             try
             {
-                RestoreFileBytesAndSddl(targetPath, backupFull, state.OriginalSddl);
+                RestoreFileBytesAndSddl(targetPath, backupFull, state.OriginalSddl, state.OriginalSha256);
             }
             catch (Exception ex)
             {
@@ -3683,36 +4490,9 @@ namespace NovaFSR
             return OperationResult.Ok(msg);
         }
 
-        private static void RestoreFileBytesAndSddl(string targetPath, string backupFull, string originalSddl)
+        private static void RestoreFileBytesAndSddl(string targetPath, string backupFull, string originalSddl, string expectedSha256 = null)
         {
-            FileAttributes origAttrs = File.Exists(targetPath) ? File.GetAttributes(targetPath) : FileAttributes.Normal;
-            NativeWin32.GrantTemporaryAdminFullControl(targetPath);
-            try
-            {
-                if ((origAttrs & FileAttributes.ReadOnly) != 0)
-                    File.SetAttributes(targetPath, origAttrs & ~FileAttributes.ReadOnly);
-
-                // Streamed 1MB buffered copy with physical disk flush (avoids 85MB LOH spike)
-                byte[] buffer = new byte[1024 * 1024];
-                using (var src = new FileStream(backupFull, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                {
-                    int bytesRead;
-                    while ((bytesRead = src.Read(buffer, 0, buffer.Length)) > 0)
-                    {
-                        dst.Write(buffer, 0, bytesRead);
-                    }
-                    dst.Flush(true);
-                }
-            }
-            finally
-            {
-                try { File.SetAttributes(targetPath, origAttrs); } catch { }
-                if (!string.IsNullOrWhiteSpace(originalSddl))
-                {
-                    NativeWin32.ApplyFileSddl(targetPath, originalSddl);
-                }
-            }
+            CopyFileAtomicallyToDriverFile(targetPath, backupFull, expectedSha256, originalSddl);
         }
 
         private static string ResolveBackupPath(string relOrAbs)
@@ -4084,7 +4864,12 @@ namespace NovaFSR
                 var sp = GpuSpoofEngine.InspectGpu(g);
                 sb.AppendLine("  - Display: " + g.DisplayName + " | OrigHW: " + (sp.OriginalHardwareName ?? "?") + " | SpoofState: " + sp.State);
                 sb.AppendLine("    PNP: " + g.PnpDeviceId + " | iGPU=" + g.IsLikelyIntegrated + " | Status=" + g.Status + " | Driver=" + g.ShownDriverVersion + " (" + g.DriverVersion + ")");
-                sb.AppendLine("    DLL: " + g.AmdxcffxPath + " | v" + g.FileVersion + " | SHA256=" + (string.IsNullOrEmpty(g.Sha256) ? "NONE" : g.Sha256.Substring(0, Math.Min(16, g.Sha256.Length))));
+                sb.AppendLine(string.Format("    DLL: {0} | v{1} | Size={2:0.00} MB ({3} bytes) | SHA256={4}",
+                    g.AmdxcffxPath,
+                    g.FileVersion,
+                    g.FileSize / (1024.0 * 1024.0),
+                    g.FileSize,
+                    string.IsNullOrEmpty(g.Sha256) ? "NONE" : g.Sha256.Substring(0, Math.Min(16, g.Sha256.Length))));
                 sb.AppendLine("    Sig: Valid=" + (g.Signature != null && g.Signature.IsValid) + " (" + (g.Signature != null ? g.Signature.StatusText : "") + ")");
                 sb.AppendLine("    Scan: " + (g.Scan != null ? (g.Scan.State + " | " + g.Scan.Message) : "null"));
                 if (g.Scan != null && g.Scan.CrashFix != null)
@@ -4110,8 +4895,27 @@ namespace NovaFSR
                     sb.AppendLine("  - " + line);
             }
 
-            AppendRecentLogTail(sb, "guard.log", 25);
+            try
+            {
+                if (Directory.Exists(BackupDir))
+                {
+                    string[] bfiles = Directory.GetFiles(BackupDir, "amdxcffx64.*.orig.dll");
+                    sb.AppendLine("Backups (" + bfiles.Length + "):");
+                    for (int i = 0; i < bfiles.Length; i++)
+                    {
+                        try
+                        {
+                            var fi = new FileInfo(bfiles[i]);
+                            sb.AppendLine(string.Format("  - {0} ({1} bytes / {2:0.00} MB)", fi.Name, fi.Length, fi.Length / (1024.0 * 1024.0)));
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
             AppendRecentLogTail(sb, "boot_recover.log", 15);
+            AppendRecentLogTail(sb, "guard.log", 25);
             return sb.ToString();
         }
 

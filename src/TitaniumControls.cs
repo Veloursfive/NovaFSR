@@ -468,6 +468,7 @@ namespace NovaFSR
     {
         public event Action<int> StepChanged;
         public event Action LockedInteractionAttempted;
+        public event Action UnavailableInteractionAttempted;
 
         private readonly Canvas _canvas;
         private readonly Path[] _majorTicks = new Path[6];
@@ -491,6 +492,7 @@ namespace NovaFSR
             Focusable = true;
             FocusVisualStyle = null;
             Background = Brushes.Transparent;
+            ToolTipService.SetShowOnDisabled(this, true);
 
             var vb = new Viewbox
             {
@@ -942,7 +944,11 @@ namespace NovaFSR
             btn.Click += (s, e) =>
             {
                 Focus();
-                if (!_isFeatureAvailable) return;
+                if (!_isFeatureAvailable)
+                {
+                    if (UnavailableInteractionAttempted != null) UnavailableInteractionAttempted();
+                    return;
+                }
                 if (_isLocked)
                 {
                     if (LockedInteractionAttempted != null) LockedInteractionAttempted();
@@ -957,7 +963,12 @@ namespace NovaFSR
         private void OnKnobMouseDown(object sender, MouseButtonEventArgs e)
         {
             Focus();
-            if (!_isFeatureAvailable) return;
+            if (!_isFeatureAvailable)
+            {
+                if (UnavailableInteractionAttempted != null) UnavailableInteractionAttempted();
+                e.Handled = true;
+                return;
+            }
             if (_isLocked)
             {
                 if (LockedInteractionAttempted != null) LockedInteractionAttempted();
@@ -1090,7 +1101,8 @@ namespace NovaFSR
                 }
                 if (_stepButtons[i] != null)
                 {
-                    _stepButtons[i].IsEnabled = _isFeatureAvailable && isAllowed;
+                    _stepButtons[i].IsEnabled = !_isFeatureAvailable || isAllowed;
+                    _stepButtons[i].Cursor = !_isFeatureAvailable ? Cursors.Help : Cursors.Hand;
                     _stepButtons[i].Foreground = isLit
                         ? TitaniumPalette.PopOrangeDark
                         : (isAllowed ? TitaniumPalette.Ink : TitaniumPalette.Hex("#9A9C97"));
@@ -1494,6 +1506,7 @@ namespace NovaFSR
                 HorizontalContentAlignment = HorizontalAlignment.Center,
                 VerticalContentAlignment = VerticalAlignment.Center
             };
+            ToolTipService.SetShowOnDisabled(btn, true);
             System.Windows.Automation.AutomationProperties.SetName(btn, label);
 
             var stack = new StackPanel
@@ -1576,8 +1589,24 @@ namespace NovaFSR
             return btn;
         }
 
-        public static void ApplyModelKeyVisual(Button btn, Border ledBar, TextBlock titleTb, bool isSelected)
+        public static void ApplyModelKeyVisual(Button btn, Border ledBar, TextBlock titleTb, bool isSelected, bool isAvailable = true)
         {
+            if (!isAvailable)
+            {
+                btn.Background = TitaniumPalette.KeycapBrush();
+                btn.BorderBrush = TitaniumPalette.Hex("#A4A6A0");
+                btn.Margin = new Thickness(0);
+                btn.RenderTransform = null;
+                btn.Opacity = 0.48;
+                btn.Cursor = Cursors.Help;
+                ledBar.Background = TitaniumPalette.Hex("#B8B9B3");
+                ledBar.Effect = null;
+                titleTb.Foreground = TitaniumPalette.Hex("#6A6C67");
+                return;
+            }
+
+            btn.Opacity = 1.0;
+            btn.Cursor = Cursors.Hand;
             if (isSelected)
             {
                 btn.Background = TitaniumPalette.Grad("#30312F", "#41423E", 0, 0, 0, 1);

@@ -425,12 +425,12 @@ namespace NovaFSR
             }
             catch (WebException wex)
             {
-                res.ErrorMessage = "无法连接 GitHub 检查更新：" + wex.Message;
+                res.ErrorMessage = "无法连接 GitHub 检查更新（" + wex.Message + "）。\n在线检查与升级需要网络能连通 GitHub，否则请直接获取最新版压缩包覆盖安装。";
                 return res;
             }
             catch (Exception ex)
             {
-                res.ErrorMessage = "检查更新失败：" + ex.Message;
+                res.ErrorMessage = "检查更新失败（" + ex.Message + "）。\n在线检查与升级需要网络能连通 GitHub，否则请直接获取最新版压缩包覆盖安装。";
                 return res;
             }
         }
@@ -512,7 +512,7 @@ namespace NovaFSR
             {
                 try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, true); } catch { }
                 DriverEngine.AppendLog("guard.log", "SelfUpdater failed: " + ex.Message);
-                return OperationResult.Fail("下载或准备升级失败：" + ex.Message);
+                return OperationResult.Fail("下载或准备升级失败：" + ex.Message + "\n\n在线下载需要网络能连通 GitHub；如当前无法访问，请直接下载最新完整压缩包解压覆盖安装。");
             }
         }
 
@@ -678,7 +678,7 @@ namespace NovaFSR
             catch (Exception ex)
             {
                 DriverEngine.AppendLog("guard.log", "DownloadMissingPak failed: " + ex.Message);
-                return OperationResult.Fail("补全 cyboman_exact.pak 失败：" + ex.Message);
+                return OperationResult.Fail("补全 cyboman_exact.pak 失败：" + ex.Message + "\n\n在线下载需要网络能连通 GitHub；如当前无法访问，请直接下载最新完整压缩包解压覆盖安装。");
             }
             finally
             {

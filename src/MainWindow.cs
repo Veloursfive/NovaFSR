@@ -32,6 +32,15 @@ namespace NovaFSR
         private AmdGpuInfo _selectedGpu;
         private GpuSpoofStatus _spoofStatus;
         private bool _hasRecoverableBackup;
+        private bool _hasRepairableBackup;
+        private string _repairableBackupPath = "";
+        private bool _autoRepairPromptShown;
+        private bool _exactAvailable = true;
+        private string _exactUnavailableReason = "";
+        private bool _exactMissingPak;
+        private bool _liteAvailable = true;
+        private string _liteUnavailableReason = "";
+        private string _knobUnavailableReason = "";
         private UpdateCheckResult _cachedUpdate;
         private UserSettings _settings;
         private int _busyDepth;
@@ -93,6 +102,7 @@ namespace NovaFSR
         private TextBlock _txtModelDefault;
         private TextBlock _txtModelExact;
         private TextBlock _txtModelLite;
+        private TextBlock _txtModelDividerVer;
 
         // Knob Control
         private TitaniumKnobControl _knob;
@@ -142,6 +152,7 @@ namespace NovaFSR
         private bool _snapPowered;
         private bool _snapSafe = true;
         private bool _snapRecover = true;
+        private bool _snapCorrupted;
         private Fsr4ModelMode _snapModel = Fsr4ModelMode.CybomanExact;
 
         public MainWindow()
@@ -341,7 +352,7 @@ namespace NovaFSR
             };
             left.Children.Add(brandText);
 
-            _btnVersionChip = TitaniumUiFactory.CreateRecessedHeaderChip("v" + DriverEngine.AppVersion, "检查更新");
+            _btnVersionChip = TitaniumUiFactory.CreateRecessedHeaderChip("v" + DriverEngine.AppVersion, "检查更新（需网络能连通 GitHub，否则请直接下载新版覆盖安装）");
             _btnVersionChip.Margin = new Thickness(14, 1, 0, 0);
             _btnVersionChip.Click += async (s, e) => await CheckAndShowUpdateAsync(silent: false);
             left.Children.Add(_btnVersionChip);
@@ -451,7 +462,7 @@ namespace NovaFSR
             divLineHost.Children.Add(new Border { Height = 1, Background = TitaniumPalette.EngravedLine });
             divLineHost.Children.Add(new Border { Height = 1, Background = TitaniumPalette.Freeze(Color.FromArgb(0xBB, 0xFF, 0xFF, 0xFF)) });
 
-            var divVer = new TextBlock
+            _txtModelDividerVer = new TextBlock
             {
                 Text = "FSR 4.1.2",
                 FontFamily = new FontFamily("Cascadia Mono, Consolas"),
@@ -463,10 +474,10 @@ namespace NovaFSR
                 Effect = new DropShadowEffect { Color = Colors.White, Opacity = 0.85, ShadowDepth = 1, BlurRadius = 0.4, Direction = 270 }
             };
             Grid.SetColumn(divLineHost, 1);
-            Grid.SetColumn(divVer, 2);
+            Grid.SetColumn(_txtModelDividerVer, 2);
             div.Children.Add(divLabel);
             div.Children.Add(divLineHost);
-            div.Children.Add(divVer);
+            div.Children.Add(_txtModelDividerVer);
             _leftBank.Children.Add(div);
 
             // 3 equal physical model keys
@@ -479,16 +490,19 @@ namespace NovaFSR
 
             _btnModelDefault = TitaniumUiFactory.CreateModelKeyButton("原版", out _ledModelDefault, out _txtModelDefault);
             _btnModelDefault.ToolTip = "AMD 官方完整版 FSR 4.1.2 原版模型（需驱动 26.10.1+）";
+            ToolTipService.SetShowOnDisabled(_btnModelDefault, true);
             _btnModelDefault.Click += (s, e) => OnModelButtonClicked(Fsr4ModelMode.Default);
             Grid.SetColumn(_btnModelDefault, 0);
 
             _btnModelExact = TitaniumUiFactory.CreateModelKeyButton("Exact", out _ledModelExact, out _txtModelExact);
             _btnModelExact.ToolTip = "Cyboman Exact 无损画质提帧（RX 6000 / 7000 / 9000）";
+            ToolTipService.SetShowOnDisabled(_btnModelExact, true);
             _btnModelExact.Click += (s, e) => OnModelButtonClicked(Fsr4ModelMode.CybomanExact);
             Grid.SetColumn(_btnModelExact, 2);
 
             _btnModelLite = TitaniumUiFactory.CreateModelKeyButton("Lite", out _ledModelLite, out _txtModelLite);
             _btnModelLite.ToolTip = "FSR 4.1.2 Lite 高性能模型（仅对 RX 6000 / 7000 有效，RX 9000 不推荐）";
+            ToolTipService.SetShowOnDisabled(_btnModelLite, true);
             _btnModelLite.Click += (s, e) => OnModelButtonClicked(Fsr4ModelMode.Lite);
             Grid.SetColumn(_btnModelLite, 4);
 
@@ -509,8 +523,10 @@ namespace NovaFSR
                 MaxHeight = 408,
                 Margin = new Thickness(12, -16, 0, -4)
             };
+            ToolTipService.SetShowOnDisabled(_knob, true);
             _knob.StepChanged += OnKnobStepChanged;
             _knob.LockedInteractionAttempted += () => OpenLockedSheet();
+            _knob.UnavailableInteractionAttempted += OnKnobUnavailableAttempted;
             Grid.SetColumn(_knob, 1);
             g.Children.Add(_knob);
 
@@ -886,6 +902,7 @@ namespace NovaFSR
 
             // Primary Orange Power Button
             _btnPower = TitaniumUiFactory.CreateOrangePowerButton(248, 52, out _txtPowerLabel);
+            ToolTipService.SetShowOnDisabled(_btnPower, true);
             _btnPower.Click += (s, e) => OnPowerButtonClicked();
             Grid.SetColumn(_btnPower, 5);
             _footerGrid.Children.Add(_btnPower);
@@ -1472,6 +1489,182 @@ namespace NovaFSR
             ShowOverlaySheet("lock", "设置正在使用中", sp, 380);
         }
 
+        private void OpenRepairCorruptedSheet()
+        {
+            string dllSizeText = "未知";
+            string corruptDetail = "检测到 amdxcffx64.dll 尾部截断、缺少版本资源或关键节区损坏。";
+            if (_isPreviewSnapshotMode)
+            {
+                dllSizeText = "12.40 MB";
+                corruptDetail = "驱动文件被截断：节区 .rdata 预期结束于 0x4F78800，实际文件仅 0xC66666 字节（12.4 MB）";
+            }
+            else if (_selectedGpu != null)
+            {
+                dllSizeText = string.Format("{0:0.00} MB", _selectedGpu.FileSize / (1024.0 * 1024.0));
+                if (_selectedGpu.Scan != null && !string.IsNullOrWhiteSpace(_selectedGpu.Scan.Message))
+                    corruptDetail = _selectedGpu.Scan.Message;
+            }
+
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text = "检测到当前显卡驱动文件 amdxcffx64.dll 不完整或已损坏，这会导致 Exact / Lite / 倍率旋钮全部不可用。",
+                FontSize = 13.5,
+                LineHeight = 21,
+                Foreground = TitaniumPalette.Ink,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            var detailBox = new Border
+            {
+                Background = TitaniumPalette.Hex("#EFEFE9"),
+                BorderBrush = TitaniumPalette.Hex("#BDBFB9"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(11, 9, 11, 9),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            var detailSp = new StackPanel();
+            detailSp.Children.Add(new TextBlock
+            {
+                Text = string.Format("当前大小：{0}\n异常详情：{1}", dllSizeText, corruptDetail),
+                FontSize = 12,
+                LineHeight = 19,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap
+            });
+            if (_hasRepairableBackup && !string.IsNullOrWhiteSpace(_repairableBackupPath))
+            {
+                string bName = System.IO.Path.GetFileName(_repairableBackupPath);
+                string bSrc = _repairableBackupPath.StartsWith(@"C:\AMD", StringComparison.OrdinalIgnoreCase)
+                    ? "C:\\AMD 官方安装缓存"
+                    : "本地 WHQL 签名原版备份";
+                detailSp.Children.Add(new TextBlock
+                {
+                    Text = string.Format("已自动匹配到可用原版：{0}（{1}）", bName, bSrc),
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = TitaniumPalette.PopOrangeDark,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 6, 0, 0)
+                });
+            }
+            detailBox.Child = detailSp;
+            sp.Children.Add(detailBox);
+
+            if (_hasRepairableBackup)
+            {
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "点击下方按钮将先写入临时文件并核验 SHA256，校验通过后再安全替换回官方原版，并自动清理已损坏的旧备份。",
+                    FontSize = 12,
+                    LineHeight = 19,
+                    Foreground = TitaniumPalette.Muted,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 0, 14)
+                });
+                TextBlock okLbl;
+                var btnRepair = CreateSheetPrimaryOrangeButton("一键修复原版驱动", 44, out okLbl);
+                btnRepair.Click += async (s, e) =>
+                {
+                    btnRepair.IsEnabled = false;
+                    CloseOverlaySheet();
+                    if (!_isPreviewSnapshotMode) await ExecuteRepairCorruptedAsync();
+                };
+                sp.Children.Add(btnRepair);
+
+                var btnManual = TitaniumUiFactory.CreateMechanicalSilverButton("手动选择其他原版备份", 0, 36, 6, 12.5);
+                btnManual.HorizontalAlignment = HorizontalAlignment.Stretch;
+                btnManual.Margin = new Thickness(0, 10, 0, 0);
+                btnManual.Click += async (s, e) =>
+                {
+                    CloseOverlaySheet();
+                    if (!_isPreviewSnapshotMode) await ExecuteManualRepairBackupAsync();
+                };
+                sp.Children.Add(btnManual);
+            }
+            else
+            {
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "暂未在本机备份目录或 C:\\AMD 缓存中找到匹配的 WHQL 签名原版。\n建议重新运行一次 AMD 官方驱动安装包覆盖/修复安装，或手动选择一份完整原版 amdxcffx64.dll 写回。",
+                    FontSize = 12.5,
+                    LineHeight = 20,
+                    Foreground = TitaniumPalette.Muted,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 0, 14)
+                });
+                TextBlock okLbl;
+                var btnManual = CreateSheetPrimaryOrangeButton("手动选择原版备份修复", 44, out okLbl);
+                btnManual.Click += async (s, e) =>
+                {
+                    btnManual.IsEnabled = false;
+                    CloseOverlaySheet();
+                    if (!_isPreviewSnapshotMode) await ExecuteManualRepairBackupAsync();
+                };
+                sp.Children.Add(btnManual);
+            }
+
+            ShowOverlaySheet("corrupted", "驱动文件损坏 · 需要修复", sp, 448);
+        }
+
+        private void OpenModelUnavailableSheet(string modelName, string reason, bool isMissingPak)
+        {
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text = string.Format("「{0}」当前在您的系统上暂不可用。", modelName),
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TitaniumPalette.Ink,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+
+            var box = new Border
+            {
+                Background = TitaniumPalette.Hex("#EFEFE9"),
+                BorderBrush = TitaniumPalette.Hex("#BDBFB9"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(11, 9, 11, 9),
+                Margin = new Thickness(0, 0, 0, 14)
+            };
+            box.Child = new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(reason) ? "当前显卡架构或驱动文件暂不支持该功能。" : reason,
+                FontSize = 12.5,
+                LineHeight = 20,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap
+            };
+            sp.Children.Add(box);
+
+            if (isMissingPak)
+            {
+                TextBlock dlLbl;
+                var btnDl = CreateSheetPrimaryOrangeButton("立即检查并补全 cyboman_exact.pak", 42, out dlLbl);
+                btnDl.Click += async (s, e) =>
+                {
+                    btnDl.IsEnabled = false;
+                    CloseOverlaySheet();
+                    if (!_isPreviewSnapshotMode) await CheckAndShowUpdateAsync(silent: false);
+                };
+                sp.Children.Add(btnDl);
+            }
+            else
+            {
+                TextBlock okLbl;
+                var btnOk = CreateSheetPrimaryOrangeButton("知道了", 42, out okLbl);
+                btnOk.Click += (s, e) => CloseOverlaySheet();
+                sp.Children.Add(btnOk);
+            }
+
+            ShowOverlaySheet("unavailable", modelName + " 暂不可用", sp, 412);
+        }
+
         private Button CreateSheetPrimaryOrangeButton(string text, double height, out TextBlock lbl)
         {
             var btn = new Button
@@ -1555,10 +1748,14 @@ namespace NovaFSR
                     DriverEngine.SaveSettings(_settings);
                     var spoofSt = await Task.Run(() => GpuSpoofEngine.InspectGpu(g));
                     bool isGPatched = g.Scan != null && g.Scan.State == PatchScanState.Patched;
+                    bool isGCorrupted = g.Scan != null && g.Scan.State == PatchScanState.Corrupted;
                     bool hasBk = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(g));
+                    string repairPath = isGCorrupted ? await Task.Run(() => DriverEngine.FindRepairableBackupFor(g)) : "";
                     if (!ReferenceEquals(_selectedGpu, g)) return;
                     _spoofStatus = spoofSt;
                     _hasRecoverableBackup = hasBk;
+                    _repairableBackupPath = repairPath ?? "";
+                    _hasRepairableBackup = !string.IsNullOrEmpty(_repairableBackupPath);
                     UpdateDashboardUi();
                     UpdateSpoofUi();
                 }
@@ -1773,6 +1970,7 @@ namespace NovaFSR
             };
 
             var btnUpdate = TitaniumUiFactory.CreateMechanicalSilverButton("检查更新", 86, 32, 6, 12);
+            btnUpdate.ToolTip = "检查更新（需网络能连通 GitHub，否则请直接下载新版覆盖安装）";
             btnUpdate.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await CheckAndShowUpdateAsync(silent: false); };
 
             actions.Children.Add(btnBackups);
@@ -1900,11 +2098,15 @@ namespace NovaFSR
                 AddDocHeading(sp, "三档 FSR 4.1.2 模型（互斥）");
                 AddDocPara(sp,
                     "• 原版：保持 AMD 官方完整版模型，兼容性最稳。\n" +
-                    "• Exact（推荐）：Cyboman Exact 离线 DXIL 重写无损加速，画质与官方逐字节一致，覆盖 RX 6000 / 7000 / 9000 全系独显。\n" +
-                    "• Lite：解除掌机/核显 SM 6.4 轻量模型白名单（仅对 RX 6000 / 7000 有效）。RX 9000 原生 FP8 更快更清晰，切 Lite 会变糊且无提帧。");
+                    "• Exact（推荐）：Cyboman Exact 离线 DXIL 重写无损加速，画质与官方逐字节一致，覆盖 RX 6000 / 7000 / 9000 全系独显。Exact 不按 Adrenalin 小版本号锁定，26.10.1+ 只要驱动内 FSR 4.1.2 着色器哈希一致即可使用。\n" +
+                    "• Lite：解除掌机/核显 SM 6.4 轻量模型白名单（仅对 RX 6000 / 7000 有效）。RX 9000 原生 FP8 更快更清晰，切 Lite 会变糊且无提帧。\n" +
+                    "• 若某按钮变灰，直接悬停或点击即可查看具体原因与处理入口。");
                 AddDocHeading(sp, "质量档自定义倍率（P6 · v1.5.0）");
                 AddDocPara(sp,
                     "动态改写驱动 GetUpscaleRatioFromQualityMode 的 QUALITY 分支，支持 1.0× / 1.1× / 1.2× / 1.3× / 1.4× / 1.5× 六档。游戏内选择「质量优先」即按该倍率渲染（1.0× 等效 DLAA 全像素抗锯齿）。");
+                AddDocHeading(sp, "安全写入与损坏驱动自愈（v1.5.1）");
+                AddDocPara(sp,
+                    "自 v1.5.1 起，补丁与恢复均改为「同目录临时文件写入 → 完整性与 SHA256 校验 → 安全替换」，避免中途异常留下残缺 DLL。若旧版本曾导致驱动截断损坏，启动后会自动通过 PE 头指纹匹配历史 WHQL 签名原版备份并引导一键修复。");
                 AddDocHeading(sp, "《三角洲行动》防闪退（P3）");
                 AddDocPara(sp,
                     "扩展驱动返回给游戏的上下文封装体至 0x6B200，并通过 23 字节跳板初始化安全标志，解决进图/切分辨率/全屏切换越界崩溃。可在底部「兼容与恢复」中开关。");
@@ -1949,10 +2151,20 @@ namespace NovaFSR
                     }
                 };
                 var updBtn = TitaniumUiFactory.CreateMechanicalSilverButton("检查更新", 96, 34, 6, 12);
+                updBtn.ToolTip = "检查更新（需网络能连通 GitHub，否则请直接下载新版覆盖安装）";
                 updBtn.Click += async (s, e) => { if (!_isPreviewSnapshotMode) await CheckAndShowUpdateAsync(silent: false); };
                 btnRow.Children.Add(qqBtn);
                 btnRow.Children.Add(updBtn);
                 sp.Children.Add(btnRow);
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "在线检查更新需要网络能连通 GitHub；如无法访问，请直接下载最新版压缩包覆盖安装。",
+                    FontSize = 11.5,
+                    LineHeight = 18,
+                    Foreground = TitaniumPalette.Muted,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 8, 0, 0)
+                });
             }
             return sp;
         }
@@ -1994,8 +2206,33 @@ namespace NovaFSR
             UpdateDashboardUi();
         }
 
+        private void OnKnobUnavailableAttempted()
+        {
+            if (!_isPreviewSnapshotMode && _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Corrupted)
+            {
+                OpenRepairCorruptedSheet();
+                return;
+            }
+            if (_isPreviewSnapshotMode && _snapCorrupted)
+            {
+                OpenRepairCorruptedSheet();
+                return;
+            }
+            OpenModelUnavailableSheet("质量档自定义倍率", _knobUnavailableReason, false);
+        }
+
         private void OnModelButtonClicked(Fsr4ModelMode mode)
         {
+            if (!_isPreviewSnapshotMode && _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Corrupted)
+            {
+                OpenRepairCorruptedSheet();
+                return;
+            }
+            if (_isPreviewSnapshotMode && _snapCorrupted)
+            {
+                OpenRepairCorruptedSheet();
+                return;
+            }
             if (!_isPreviewSnapshotMode && IsCurrentGpuPatched())
             {
                 OpenLockedSheet();
@@ -2004,6 +2241,17 @@ namespace NovaFSR
             if (_isPreviewSnapshotMode && _snapPowered)
             {
                 OpenLockedSheet();
+                return;
+            }
+
+            if (mode == Fsr4ModelMode.CybomanExact && !_exactAvailable)
+            {
+                OpenModelUnavailableSheet("Exact", _exactUnavailableReason, _exactMissingPak);
+                return;
+            }
+            if (mode == Fsr4ModelMode.Lite && !_liteAvailable)
+            {
+                OpenModelUnavailableSheet("Lite", _liteUnavailableReason, false);
                 return;
             }
 
@@ -2029,7 +2277,8 @@ namespace NovaFSR
             if (_isBusy) return;
             if (_isPreviewSnapshotMode)
             {
-                if (_snapPowered) OpenRestoreConfirmSheet(false);
+                if (_snapCorrupted) OpenRepairCorruptedSheet();
+                else if (_snapPowered) OpenRestoreConfirmSheet(false);
                 else OpenApplyConfirmSheet();
                 return;
             }
@@ -2040,13 +2289,16 @@ namespace NovaFSR
                 return;
             }
 
+            bool isCorrupted = _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Corrupted;
             bool isPatched = IsCurrentGpuPatched();
             bool isPatchable = _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.OriginalPatchable;
             var state = DriverEngine.LoadState();
             bool hasPending = state != null && state.PendingRecovery;
             bool bootArmed = DriverEngine.IsBootRecoveryTaskArmed();
 
-            if (isPatched)
+            if (isCorrupted)
+                OpenRepairCorruptedSheet();
+            else if (isPatched)
                 OpenRestoreConfirmSheet(false);
             else if (isPatchable)
                 OpenApplyConfirmSheet();
@@ -2067,9 +2319,16 @@ namespace NovaFSR
                 _suppressGpuComboEvent = true;
                 try { _cmbGpu.SelectedItem = _selectedGpu; } finally { _suppressGpuComboEvent = false; }
             }
-            var spoofSt = await Task.Run(() => GpuSpoofEngine.InspectGpu(_selectedGpu));
-            bool isGPatched = _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Patched;
-            _hasRecoverableBackup = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(_selectedGpu));
+            var cur = _selectedGpu;
+            var spoofSt = await Task.Run(() => GpuSpoofEngine.InspectGpu(cur));
+            bool isGPatched = cur.Scan != null && cur.Scan.State == PatchScanState.Patched;
+            bool isGCorrupted = cur.Scan != null && cur.Scan.State == PatchScanState.Corrupted;
+            bool hasBk = isGPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(cur));
+            string repairPath = isGCorrupted ? await Task.Run(() => DriverEngine.FindRepairableBackupFor(cur)) : "";
+            if (!ReferenceEquals(_selectedGpu, cur)) return;
+            _hasRecoverableBackup = hasBk;
+            _repairableBackupPath = repairPath ?? "";
+            _hasRepairableBackup = !string.IsNullOrEmpty(_repairableBackupPath);
             _spoofStatus = spoofSt;
             UpdateDashboardUi();
             UpdateSpoofUi();
@@ -2092,11 +2351,11 @@ namespace NovaFSR
             if (_lcdOutputRes != null) _lcdOutputRes.Text = string.Format("{0}×{1}", _outWidth, _outHeight);
         }
 
-        private void UpdateModelButtonsVisual(Fsr4ModelMode mode)
+        private void UpdateModelButtonsVisual(Fsr4ModelMode mode, bool defaultAvail = true, bool exactAvail = true, bool liteAvail = true)
         {
-            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelDefault, _ledModelDefault, _txtModelDefault, mode == Fsr4ModelMode.Default);
-            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelExact, _ledModelExact, _txtModelExact, mode == Fsr4ModelMode.CybomanExact);
-            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelLite, _ledModelLite, _txtModelLite, mode == Fsr4ModelMode.Lite);
+            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelDefault, _ledModelDefault, _txtModelDefault, defaultAvail && mode == Fsr4ModelMode.Default, defaultAvail);
+            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelExact, _ledModelExact, _txtModelExact, exactAvail && mode == Fsr4ModelMode.CybomanExact, exactAvail);
+            TitaniumUiFactory.ApplyModelKeyVisual(_btnModelLite, _ledModelLite, _txtModelLite, liteAvail && mode == Fsr4ModelMode.Lite, liteAvail);
         }
 
         private void UpdateGuardBadgeCount()
@@ -2159,7 +2418,31 @@ namespace NovaFSR
         {
             if (_isPreviewSnapshotMode)
             {
-                UpdateModelButtonsVisual(_snapModel);
+                if (_snapCorrupted)
+                {
+                    if (_txtModelDividerVer != null)
+                    {
+                        _txtModelDividerVer.Text = "DLL 损坏";
+                        _txtModelDividerVer.Foreground = TitaniumPalette.LcdRed;
+                    }
+                    UpdateModelButtonsVisual(_snapModel, false, false, false);
+                    UpdateGuardBadgeCount();
+                    _knob.SetStateFlags(false, false, false);
+                    _knob.SetStep(15, false, false);
+                    UpdateLcdResolutionReadout(15);
+                    _lcdStateDot.Fill = TitaniumPalette.LcdRed;
+                    _lcdStateText.Text = _hasRepairableBackup ? "驱动文件损坏 · 可一键修复" : "驱动文件已损坏 · 需重装驱动";
+                    SetPowerLed(false);
+                    _txtPowerLabel.Text = _hasRepairableBackup ? "一键修复损坏驱动" : "手动选择原版修复";
+                    _btnPower.IsEnabled = true;
+                    return;
+                }
+                if (_txtModelDividerVer != null)
+                {
+                    _txtModelDividerVer.Text = "FSR 4.1.2";
+                    _txtModelDividerVer.Foreground = TitaniumPalette.LabelGray;
+                }
+                UpdateModelButtonsVisual(_snapModel, true, _exactAvailable, _liteAvailable);
                 UpdateGuardBadgeCount();
                 UpdateLcdResolutionReadout(_knob.Step);
                 _lcdStateText.Text = _snapPowered ? (GetShortModelLabel(_snapModel) + " · 签名临时失效") : "原版驱动 · 签名完整";
@@ -2178,6 +2461,17 @@ namespace NovaFSR
 
             if (_selectedGpu == null)
             {
+                if (_txtModelDividerVer != null)
+                {
+                    _txtModelDividerVer.Text = "FSR 4.1.2";
+                    _txtModelDividerVer.Foreground = TitaniumPalette.LabelGray;
+                }
+                _exactAvailable = false;
+                _exactUnavailableReason = "未检测到 AMD 显卡";
+                _exactMissingPak = false;
+                _liteAvailable = false;
+                _liteUnavailableReason = "未检测到 AMD 显卡";
+                _knobUnavailableReason = "未检测到 AMD 显卡";
                 _lcdStateDot.Fill = TitaniumPalette.LcdRed;
                 _lcdStateText.Text = "未检测到 AMD 显卡";
                 _lcdDriverText.Text = "DRV --";
@@ -2193,89 +2487,158 @@ namespace NovaFSR
             }
 
             var g = _selectedGpu;
+            bool isCorrupted = g.Scan != null && g.Scan.State == PatchScanState.Corrupted;
             bool isPatched = g.Scan != null && g.Scan.State == PatchScanState.Patched;
             bool isPatchable = g.Scan != null && g.Scan.State == PatchScanState.OriginalPatchable;
             bool sigValid = g.Signature != null && g.Signature.IsValid;
             bool hasPending = state != null && state.PendingRecovery;
 
-            bool liteAvail = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
-            bool liteActive = g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched;
-            bool cyboAvail = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.Available;
-            bool cyboActive = g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.AlreadyPatched;
-            bool naaAvail = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.Available;
-            bool naaCustom = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.SupportsCustomRatios;
-            bool naaActive = g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.AlreadyPatched;
+            bool liteAvail = !isCorrupted && g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.Available;
+            bool liteActive = !isCorrupted && g.Scan != null && g.Scan.LiteModel != null && g.Scan.LiteModel.AlreadyPatched;
+            bool cyboAvail = !isCorrupted && g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.Available;
+            bool cyboActive = !isCorrupted && g.Scan != null && g.Scan.CybomanExact != null && g.Scan.CybomanExact.AlreadyPatched;
+            bool naaAvail = !isCorrupted && g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.Available;
+            bool naaCustom = !isCorrupted && g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.SupportsCustomRatios;
+            bool naaActive = !isCorrupted && g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.AlreadyPatched;
             float activeRatio = (g.Scan != null && g.Scan.QualityNativeAa != null && g.Scan.QualityNativeAa.ActiveRatio > 0f)
                 ? g.Scan.QualityNativeAa.ActiveRatio : 1.5f;
 
             Fsr4ModelMode selectedMode = _settings.GetEffectiveModelMode();
             Fsr4ModelMode activeMode = cyboActive ? Fsr4ModelMode.CybomanExact : (liteActive ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
 
-            // Model button availability
-            bool cyboSelectable = cyboAvail || cyboActive;
-            _btnModelExact.IsEnabled = cyboSelectable;
-            if (cyboSelectable)
+            // Divider status label
+            if (_txtModelDividerVer != null)
             {
-                _btnModelExact.ToolTip = "Cyboman Exact 无损画质提帧（RX 6000 / 7000 / 9000）";
+                if (isCorrupted)
+                {
+                    _txtModelDividerVer.Text = "DLL 损坏";
+                    _txtModelDividerVer.Foreground = TitaniumPalette.LcdRed;
+                }
+                else
+                {
+                    _txtModelDividerVer.Text = "FSR 4.1.2";
+                    _txtModelDividerVer.Foreground = TitaniumPalette.LabelGray;
+                }
             }
-            else if (g.Scan != null && g.Scan.CybomanExact != null && !g.Scan.CybomanExact.PakPresent)
+
+            // Keep model buttons clickable so disabled/unavailable keys always explain why on hover & click
+            _btnModelDefault.IsEnabled = true;
+            _btnModelExact.IsEnabled = true;
+            _btnModelLite.IsEnabled = true;
+
+            if (isCorrupted)
             {
-                _btnModelExact.ToolTip = "缺少 cyboman_exact.pak，点击顶部版本牌检查更新可一键补全";
-            }
-            else if (g.Scan != null && g.Scan.CybomanExact != null && !string.IsNullOrWhiteSpace(g.Scan.CybomanExact.StatusSummary))
-            {
-                _btnModelExact.ToolTip = g.Scan.CybomanExact.StatusSummary;
+                string corruptMsg = (g.Scan != null && !string.IsNullOrWhiteSpace(g.Scan.Message))
+                    ? g.Scan.Message
+                    : "驱动文件 amdxcffx64.dll 不完整或已损坏";
+                _exactAvailable = false;
+                _exactMissingPak = false;
+                _exactUnavailableReason = corruptMsg;
+                _liteAvailable = false;
+                _liteUnavailableReason = corruptMsg;
+                _knobUnavailableReason = corruptMsg;
+                _btnModelDefault.ToolTip = "驱动文件已损坏，点击查看修复方案";
+                _btnModelExact.ToolTip = "驱动文件已损坏，点击查看修复方案";
+                _btnModelLite.ToolTip = "驱动文件已损坏，点击查看修复方案";
             }
             else
             {
-                _btnModelExact.ToolTip = "当前显卡/驱动不支持 Exact";
+                _btnModelDefault.ToolTip = "AMD 官方完整版 FSR 4.1.2 原版模型（需驱动 26.10.1+）";
+
+                bool cyboSelectable = cyboAvail || cyboActive;
+                _exactAvailable = cyboSelectable;
+                _exactMissingPak = (!cyboSelectable && g.Scan != null && g.Scan.CybomanExact != null && !g.Scan.CybomanExact.PakPresent);
+                if (cyboSelectable)
+                {
+                    _exactUnavailableReason = "";
+                    _btnModelExact.ToolTip = "Cyboman Exact 无损画质提帧（RX 6000 / 7000 / 9000）";
+                }
+                else if (_exactMissingPak)
+                {
+                    _exactUnavailableReason = "未检测到 cyboman_exact.pak 差量包\n（程序目录与 C:\\ProgramData\\NovaFSR 缓存均缺失）。\n\n点击下方按钮可在线补全（需网络能连通 GitHub）；若无法访问，请直接解压最新完整版压缩包覆盖安装。";
+                    _btnModelExact.ToolTip = "缺少 cyboman_exact.pak（点击可在线补全或查看说明）";
+                }
+                else if (g.Scan != null && g.Scan.CybomanExact != null && !string.IsNullOrWhiteSpace(g.Scan.CybomanExact.StatusSummary))
+                {
+                    _exactUnavailableReason = g.Scan.CybomanExact.StatusSummary +
+                        "\n\n注：Exact 按驱动内 FSR 4.1.2 着色器哈希匹配，不按 Adrenalin 小版本号锁定；若驱动过旧或被第三方替换，建议安装官方 26.10.1+ 原版驱动。";
+                    _btnModelExact.ToolTip = g.Scan.CybomanExact.StatusSummary + "（点击查看详情）";
+                }
+                else
+                {
+                    _exactUnavailableReason = "当前显卡或驱动暂不支持 Exact。";
+                    _btnModelExact.ToolTip = "当前显卡/驱动不支持 Exact（点击查看详情）";
+                }
+
+                if (!cyboSelectable && selectedMode == Fsr4ModelMode.CybomanExact && !isPatched)
+                {
+                    selectedMode = Fsr4ModelMode.Default;
+                    _settings.SetEffectiveModelMode(selectedMode);
+                }
+
+                bool liteSelectable = liteAvail || liteActive;
+                _liteAvailable = liteSelectable;
+                if (!liteSelectable)
+                {
+                    _liteUnavailableReason = (g.Scan != null && g.Scan.LiteModel != null && !string.IsNullOrWhiteSpace(g.Scan.LiteModel.StatusSummary))
+                        ? g.Scan.LiteModel.StatusSummary + "\n\n注：Lite 需使用包含 FSR4L-i8 模型的官方 AMD 26.10.1+ 驱动。"
+                        : "当前驱动未包含 FSR 4.1.2 Lite 模型。";
+                    _btnModelLite.ToolTip = "当前驱动未包含 FSR 4.1.2 Lite 模型（点击查看详情）";
+                }
+                else if (DriverEngine.IsRdna4Rx9000Gpu(g))
+                {
+                    _liteUnavailableReason = "";
+                    _btnModelLite.ToolTip = "RX 9000 原生 FP8 更快更清晰，切 Lite 会变糊且无提帧，建议使用 Exact";
+                }
+                else
+                {
+                    _liteUnavailableReason = "";
+                    _btnModelLite.ToolTip = "FSR 4.1.2 Lite 高性能模型（仅对 RX 6000 / 7000 有效，RX 9000 不推荐）";
+                }
+
+                if (!liteSelectable && selectedMode == Fsr4ModelMode.Lite && !isPatched)
+                {
+                    selectedMode = Fsr4ModelMode.Default;
+                    _settings.SetEffectiveModelMode(selectedMode);
+                }
+
+                _knobUnavailableReason = (!naaAvail && g.Scan != null && g.Scan.QualityNativeAa != null && !string.IsNullOrWhiteSpace(g.Scan.QualityNativeAa.StatusSummary))
+                    ? g.Scan.QualityNativeAa.StatusSummary
+                    : "当前驱动未适配质量档自定义倍率覆写。";
             }
 
-            if (!cyboSelectable && selectedMode == Fsr4ModelMode.CybomanExact && !isPatched)
-            {
-                selectedMode = Fsr4ModelMode.Default;
-                _settings.SetEffectiveModelMode(selectedMode);
-            }
-
-            bool liteSelectable = liteAvail || liteActive;
-            _btnModelLite.IsEnabled = liteSelectable;
-            if (!liteSelectable)
-            {
-                _btnModelLite.ToolTip = "当前驱动未包含 FSR 4.1.2 Lite 模型";
-            }
-            else if (DriverEngine.IsRdna4Rx9000Gpu(g))
-            {
-                _btnModelLite.ToolTip = "RX 9000 原生 FP8 更快更清晰，切 Lite 会变糊且无提帧，建议使用 Exact";
-            }
-            else
-            {
-                _btnModelLite.ToolTip = "FSR 4.1.2 Lite 高性能模型（仅对 RX 6000 / 7000 有效，RX 9000 不推荐）";
-            }
-
-            if (!liteSelectable && selectedMode == Fsr4ModelMode.Lite && !isPatched)
-            {
-                selectedMode = Fsr4ModelMode.Default;
-                _settings.SetEffectiveModelMode(selectedMode);
-            }
-
-            UpdateModelButtonsVisual(isPatched ? activeMode : selectedMode);
+            UpdateModelButtonsVisual(
+                isPatched ? activeMode : selectedMode,
+                !isCorrupted,
+                _exactAvailable,
+                _liteAvailable);
 
             bool belowMin = IsAdrenalinBelowMin(g.FriendlyDriverVersion);
             _lcdDriverText.Text = string.Format("DRV {0}{1}", g.ShownDriverVersion, belowMin ? "!" : "");
             _lcdDriverText.ToolTip = belowMin
                 ? "当前驱动低于 26.10.1，建议升级 AMD Adrenalin 驱动"
-                : string.Format("amdxcffx64 v{0}", g.FileVersion);
+                : string.Format("amdxcffx64 v{0} ({1:0.00} MB)", g.FileVersion, g.FileSize / (1024.0 * 1024.0));
 
             _lcdDeviceName.Text = g.DisplayName;
-            _lcdDeviceName.ToolTip = string.Format("{0}\namdxcffx64 v{1}\n{2}", g.DisplayName, g.FileVersion, g.AmdxcffxPath ?? "");
+            _lcdDeviceName.ToolTip = string.Format("{0}\namdxcffx64 v{1} · {2:0.00} MB\n{3}", g.DisplayName, g.FileVersion, g.FileSize / (1024.0 * 1024.0), g.AmdxcffxPath ?? "");
             _lcdSpoofTag.Visibility = (_spoofStatus != null && _spoofStatus.State == GpuSpoofState.SpoofedByNovaFsr)
                 ? Visibility.Visible : Visibility.Collapsed;
             _lcdGpuCycleBtn.Visibility = (_gpus != null && _gpus.Count > 1) ? Visibility.Visible : Visibility.Collapsed;
 
             // Knob state
-            bool knobFeatureAvail = !((isPatched || isPatchable) && !naaAvail);
-            _knob.SetStateFlags(isPatched, knobFeatureAvail, naaCustom || !isPatchable);
-            if (isPatched && naaActive)
+            bool knobFeatureAvail = !isCorrupted && !((isPatched || isPatchable) && !naaAvail);
+            _knob.SetStateFlags(isPatched, knobFeatureAvail, naaCustom || (!isCorrupted && !isPatchable));
+            _knob.ToolTip = knobFeatureAvail
+                ? "拖动、滚轮或点击刻度调节「质量优先」渲染倍率（1.0× = Native AA）"
+                : (_knobUnavailableReason + "（点击查看详情）");
+
+            if (isCorrupted || (!naaAvail && !isPatched))
+            {
+                // Avoid displaying stale saved ratio (e.g. 1.0x) when P6 is unavailable or DLL is corrupted
+                _knob.SetStep(15, false, false);
+                UpdateLcdResolutionReadout(15);
+            }
+            else if (isPatched && naaActive)
             {
                 _knob.SetStep(RatioToStep(activeRatio), false, false);
                 UpdateLcdResolutionReadout(RatioToStep(activeRatio));
@@ -2287,7 +2650,15 @@ namespace NovaFSR
                 UpdateLcdResolutionReadout(savedStep);
             }
 
-            if (isPatched)
+            if (isCorrupted)
+            {
+                _lcdStateDot.Fill = TitaniumPalette.LcdRed;
+                _lcdStateText.Text = _hasRepairableBackup ? "驱动文件损坏 · 可一键修复" : "驱动文件已损坏 · 需重装驱动";
+                SetPowerLed(false);
+                _txtPowerLabel.Text = _hasRepairableBackup ? "一键修复损坏驱动" : "手动选择原版修复";
+                _btnPower.IsEnabled = !_isBusy;
+            }
+            else if (isPatched)
             {
                 _lcdStateDot.Fill = TitaniumPalette.PopOrange;
                 _lcdStateText.Text = GetShortModelLabel(activeMode) + " · 签名临时失效";
@@ -2348,8 +2719,13 @@ namespace NovaFSR
             _snapModel = model;
             _snapSafe = safeFix;
             _snapRecover = bootRecover;
+            _snapCorrupted = (overlayKind == "corrupted");
             _outWidth = outputW;
             _outHeight = outputH;
+            _exactAvailable = (overlayKind != "unavailable" && !_snapCorrupted);
+            _liteAvailable = !_snapCorrupted;
+            _hasRepairableBackup = _snapCorrupted;
+            _repairableBackupPath = _snapCorrupted ? @"C:\ProgramData\NovaFSR\backups\amdxcffx64.2.4.0.4541.3F5B6386D0A3AB80.orig.dll" : "";
 
             _lcdDeviceName.Text = gpuName;
             _lcdDriverText.Text = "DRV " + driverVer;
@@ -2358,8 +2734,8 @@ namespace NovaFSR
             _btnModelExact.IsEnabled = true;
             _btnModelLite.IsEnabled = true;
             _btnModelDefault.IsEnabled = true;
-            _knob.SetStateFlags(powered, true, true);
-            _knob.SetStep(step, false, false);
+            _knob.SetStateFlags(powered, !_snapCorrupted, !_snapCorrupted);
+            _knob.SetStep(_snapCorrupted ? 15 : step, false, false);
             UpdateDashboardUi();
 
             if (_txtTdrStatus != null) _txtTdrStatus.Text = "驱动超时：2s（默认）";
@@ -2388,6 +2764,9 @@ namespace NovaFSR
             else if (overlayKind == "tools") OpenToolsSheet();
             else if (overlayKind == "logs") OpenLogsSheet();
             else if (overlayKind == "docs") OpenDocsSheet(1);
+            else if (overlayKind == "corrupted") OpenRepairCorruptedSheet();
+            else if (overlayKind == "unavailable") OpenModelUnavailableSheet("Exact", "未检测到 cyboman_exact.pak 差量包\n（程序目录与 C:\\ProgramData\\NovaFSR 缓存均缺失）。\n\n点击下方按钮可在线补全（需网络能连通 GitHub）；若无法访问，请直接解压最新完整版压缩包覆盖安装。", true);
+            else if (overlayKind == "update_hint") OpenUpdateNetworkHintSheet("无法连接 GitHub 检查更新（操作超时）。\n在线检查与升级需要网络能连通 GitHub，否则请直接获取最新版压缩包覆盖安装。", SelfUpdater.ReleasesPageUrl);
         }
 
         // ==================== Lifecycle & Core Engine Integration ====================
@@ -2429,6 +2808,11 @@ namespace NovaFSR
             if (!_settings.RiskAcknowledged)
             {
                 OpenRiskSheet(true);
+            }
+            else if (_selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Corrupted && !_autoRepairPromptShown)
+            {
+                _autoRepairPromptShown = true;
+                OpenRepairCorruptedSheet();
             }
 
             var _ = CheckAndShowUpdateAsync(silent: true);
@@ -2499,7 +2883,10 @@ namespace NovaFSR
                 finally { _suppressGpuComboEvent = false; }
 
                 bool isSelPatched = _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Patched;
+                bool isSelCorrupted = _selectedGpu != null && _selectedGpu.Scan != null && _selectedGpu.Scan.State == PatchScanState.Corrupted;
                 _hasRecoverableBackup = isSelPatched && await Task.Run(() => DriverEngine.HasRecoverableBackupFor(_selectedGpu));
+                _repairableBackupPath = isSelCorrupted ? await Task.Run(() => DriverEngine.FindRepairableBackupFor(_selectedGpu)) : "";
+                _hasRepairableBackup = !string.IsNullOrEmpty(_repairableBackupPath);
                 _spoofStatus = _selectedGpu != null ? await Task.Run(() => GpuSpoofEngine.InspectGpu(_selectedGpu)) : null;
 
                 if (_txtWuStatus != null)
@@ -2523,6 +2910,35 @@ namespace NovaFSR
                 UpdateDashboardUi();
                 UpdateSpoofUi();
                 Log(string.Format("环境刷新完成：检测到 {0} 张 AMD 显卡。", _gpus.Count));
+                if (_selectedGpu != null)
+                {
+                    var sg = _selectedGpu;
+                    Log(string.Format("当前显卡：{0} | 驱动 {1} | amdxcffx64 v{2} ({3:0.00} MB) | 签名：{4}",
+                        sg.DisplayName,
+                        sg.ShownDriverVersion,
+                        sg.FileVersion,
+                        sg.FileSize / (1024.0 * 1024.0),
+                        (sg.Signature != null && sg.Signature.IsValid) ? "有效" : (sg.Signature != null ? sg.Signature.StatusText : "无效")));
+                    if (sg.Scan != null)
+                    {
+                        Log(string.Format("扫描状态：{0} | {1}", sg.Scan.State, sg.Scan.Message));
+                        if (sg.Scan.State == PatchScanState.Corrupted)
+                        {
+                            Log(_hasRepairableBackup
+                                ? ("已自动匹配到可用原版备份：" + _repairableBackupPath)
+                                : "警告：未找到匹配的 WHQL 签名原版备份，请手动选择备份或重装官方 AMD 驱动。");
+                        }
+                        else
+                        {
+                            if (sg.Scan.CybomanExact != null)
+                                Log("  Exact: " + sg.Scan.CybomanExact.StatusSummary);
+                            if (sg.Scan.LiteModel != null)
+                                Log("  Lite: " + sg.Scan.LiteModel.StatusSummary);
+                            if (sg.Scan.QualityNativeAa != null)
+                                Log("  P6 倍率: " + sg.Scan.QualityNativeAa.StatusSummary);
+                        }
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -2564,6 +2980,69 @@ namespace NovaFSR
                     _btnSpoofApply.IsEnabled = false;
                     _btnSpoofRestore.Visibility = Visibility.Collapsed;
                     break;
+            }
+        }
+
+        private async Task ExecuteRepairCorruptedAsync()
+        {
+            if (_selectedGpu == null) return;
+            SetBusy(true);
+            try
+            {
+                var gpu = _selectedGpu;
+                Log("正在通过 WHQL 签名原版备份修复损坏的 amdxcffx64.dll ...");
+                var res = await Task.Run(() => DriverEngine.RepairCorruptedDriver(gpu, 3));
+                if (!res.Success)
+                {
+                    ShowOperationError("修复失败", res);
+                }
+                else
+                {
+                    Log(res.Message.Replace("\n", " "));
+                    MessageBox.Show(this, res.Message, "NovaFSR · 修复成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                await RefreshAllAsync();
+            }
+            finally
+            {
+                SetBusy(false);
+                UpdateDashboardUi();
+            }
+        }
+
+        private async Task ExecuteManualRepairBackupAsync()
+        {
+            if (_selectedGpu == null) return;
+            using (var ofd = new Forms.OpenFileDialog
+            {
+                Title = "选择官方原版 amdxcffx64.dll 或旧版备份文件",
+                Filter = "AMD FSR 原版备份|amdxcffx64*.dll|所有 DLL 文件|*.dll"
+            })
+            {
+                if (ofd.ShowDialog() != Forms.DialogResult.OK) return;
+                SetBusy(true);
+                try
+                {
+                    var gpu = _selectedGpu;
+                    string chosen = ofd.FileName;
+                    Log("正在通过手动选定备份修复：" + chosen);
+                    var manualRes = await Task.Run(() => DriverEngine.RestoreFromManualBackupFile(gpu, chosen, 3));
+                    if (!manualRes.Success)
+                    {
+                        ShowOperationError("手动修复失败", manualRes);
+                    }
+                    else
+                    {
+                        Log(manualRes.Message);
+                        MessageBox.Show(this, manualRes.Message, "NovaFSR · 修复成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }
+                    await RefreshAllAsync();
+                }
+                finally
+                {
+                    SetBusy(false);
+                    UpdateDashboardUi();
+                }
             }
         }
 
@@ -3023,9 +3502,8 @@ namespace NovaFSR
 
                 if (!info.Success)
                 {
-                    var open = MessageBox.Show(this, info.ErrorMessage + "\n\n是否打开 GitHub Releases 页面？",
-                        "检查更新失败 · NovaFSR", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-                    if (open == MessageBoxResult.Yes) { try { Process.Start(info.ReleasePageUrl); } catch { } }
+                    Log("检查更新失败：" + (info.ErrorMessage ?? "").Replace("\n", " "));
+                    OpenUpdateNetworkHintSheet(info.ErrorMessage, info.ReleasePageUrl);
                     return;
                 }
 
@@ -3072,6 +3550,75 @@ namespace NovaFSR
             }
         }
 
+        private void OpenUpdateNetworkHintSheet(string errorDetail, string releaseUrl)
+        {
+            string targetUrl = string.IsNullOrWhiteSpace(releaseUrl) ? SelfUpdater.ReleasesPageUrl : releaseUrl;
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text = "在线检查更新与一键升级需要当前网络能正常连通 GitHub。\n如果无法访问 GitHub，请直接获取最新完整版压缩包，解压运行新版即可自动覆盖安装（原版备份与配置完整保留）。",
+                FontSize = 13,
+                LineHeight = 21,
+                Foreground = TitaniumPalette.Ink,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 12)
+            });
+
+            var box = new Border
+            {
+                Background = TitaniumPalette.Hex("#EFEFE9"),
+                BorderBrush = TitaniumPalette.Hex("#BDBFB9"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(11, 9, 11, 9),
+                Margin = new Thickness(0, 0, 0, 14)
+            };
+            string cleanDetail = string.IsNullOrWhiteSpace(errorDetail) ? "未能连接到 GitHub Releases 接口。" : errorDetail.Trim();
+            int nl = cleanDetail.IndexOf('\n');
+            if (nl > 0 && cleanDetail.IndexOf("在线检查与升级需要", StringComparison.Ordinal) > nl)
+                cleanDetail = cleanDetail.Substring(0, nl).Trim();
+
+            box.Child = new TextBlock
+            {
+                Text = cleanDetail,
+                FontSize = 12,
+                LineHeight = 19,
+                Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap
+            };
+            sp.Children.Add(box);
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var qqBtn = TitaniumUiFactory.CreateMechanicalSilverButton("复制 QQ 群号", 112, 36, 7, 12);
+            qqBtn.Margin = new Thickness(0, 0, 8, 0);
+            qqBtn.ToolTip = "QQ 群：1132943188";
+            qqBtn.Click += async (s, e) =>
+            {
+                if (TryCopyToClipboard("1132943188"))
+                {
+                    qqBtn.Content = "已复制 ✓";
+                    await Task.Delay(1400);
+                    qqBtn.Content = "复制 QQ 群号";
+                }
+            };
+
+            var openBtn = TitaniumUiFactory.CreateMechanicalSilverButton("打开 GitHub 发布页", 136, 36, 7, 12);
+            openBtn.Margin = new Thickness(0, 0, 8, 0);
+            openBtn.Click += (s, e) => { try { Process.Start(targetUrl); } catch { } };
+
+            TextBlock okLbl;
+            var okBtn = CreateSheetPrimaryOrangeButton("知道了", 36, out okLbl);
+            okBtn.Width = 92;
+            okBtn.Click += (s, e) => CloseOverlaySheet();
+
+            btnRow.Children.Add(qqBtn);
+            btnRow.Children.Add(openBtn);
+            btnRow.Children.Add(okBtn);
+            sp.Children.Add(btnRow);
+
+            ShowOverlaySheet("update_hint", "在线更新需连通 GitHub", sp, 456);
+        }
+
         private void ShowUpdateModal(UpdateCheckResult info)
         {
             var dlg = CreateTitaniumModalWindow("发现新版本 · NovaFSR", 480);
@@ -3085,9 +3632,11 @@ namespace NovaFSR
             });
             root.Children.Add(new TextBlock
             {
-                Text = "原地一键升级，原版驱动备份与配置完整保留。",
+                Text = "原地一键升级，原版驱动备份与配置完整保留。\n提示：在线升级需要网络能连通 GitHub，若下载失败请直接获取新版压缩包覆盖安装。",
                 FontSize = 12.5,
+                LineHeight = 19,
                 Foreground = TitaniumPalette.Muted,
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 12)
             });
 

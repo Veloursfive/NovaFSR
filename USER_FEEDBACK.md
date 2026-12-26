@@ -9,6 +9,8 @@
 | FB-001 | 2026-12-23 | v1.4.1 | 改显卡型号 (`GpuSpoofEngine` / `MainWindow`) | 改显卡后黑屏很久很久 | 高 | 已修复 (v1.4.2) |
 | FB-002 | 2026-12-23 | v1.4.1 | Exact 差量包定位 & 改显卡兼容性 (`DriverEngine` / `MainWindow`) | 先改显卡后提示缺少 cyboman_exact.pak（改之前正常） | 中高 | 已修复 (v1.4.2) |
 | FB-003 | 2026-12-23 | v1.4.1 | 软件升级与桌面快捷方式 (`SelfUpdater` / `MainWindow` / `Program`) | 在线升级或下载新版后自动覆盖旧版本并支持桌面快捷方式 | 中 | 已实现 (v1.4.2) |
+| FB-004 | 2026-12-25 | v1.5.0 | P6 质量档 1.0× vs 性能档 2.0× | 静态截图肉眼差距小但帧数差距大（161 vs 310 FPS） | 低 | 非 Bug（核验已生效） |
+| FB-005 | 2026-12-25 | v1.5.0 | 驱动写入/恢复安全性、PE 校验、防污染、UI 禁用态 (`DriverEngine` / `MainWindow` / `TitaniumControls`) | 部分用户出现 Exact/Lite 同时变灰且无提示（RX 9070 GRE 诊断实锤为 DLL 中途截断损坏且坏备份污染） | 高 | 已修复 (v1.5.1) |
 
 ---
 
@@ -92,3 +94,41 @@ GitHub 在线升级或用户手动下载运行新版 `NovaFSR.exe` 后，自动�
 - [x] 顶部工具栏新增「桌面快捷方式」按钮，升级与覆盖迁移弹窗默认勾选「自动创建/更新桌面快捷方式（NovaFSR）」。
 
 > 已知限制：若旧版 `NovaFSR.exe` 已在托盘/后台运行，手动双击新版会因单实例互斥锁激活旧窗口而退出，需先退出旧版再运行新版触发覆盖迁移弹窗。
+
+---
+
+## [FB-004] 1.0× 质量优先与局内切性能优先画面差距小但帧数差很大
+
+- **反馈日期**：2026-12-25
+- **涉及版本**：v1.5.0
+- **模块**：P6 质量档倍率（`src/DriverEngine.cs`）
+- **状态**：非 Bug（已核验正常生效）
+- **优先级**：低
+
+### 结论
+1. `amdxcffx64.dll` 内 `GetUpscaleRatioFromQualityMode`（RVA `0x13A0D0`）为全驱动唯一档位倍率表，P6 仅修改 `QUALITY` 分支（`1.5f → 1.0f`），`PERFORMANCE` 分支保持 `2.0f`。
+2. 帧数从 `161 FPS → 310 FPS`（+92.5%）直接印证 `1.0×`（100% 像素）与 `2.0×`（25% 像素）均生效。
+3. 对齐区域拉普拉斯锐度实测：手套网眼 `1.49×`、匕首刻纹 `1.35×`、棕榈树叶 `1.30×`、左侧墙面 `1.18×`、远处斜塔 `1.13×`（HUD 对照区 `0.94×`）。静态下 FSR 4 ML 多帧重建削弱了观感差距，动态拉枪与远点架枪场景差异明显。
+
+---
+
+## [FB-005] 右边两个模型键（Exact / Lite）同时或单个不可点击
+
+- **反馈日期**：2026-12-25
+- **涉及版本**：v1.5.0
+- **模块**：`src/NativeWin32.cs` / `src/DriverEngine.cs` / `src/TitaniumControls.cs` / `src/MainWindow.cs`
+- **状态**：已修复 (v1.5.1)
+- **优先级**：高
+
+### 根因定位
+1. **非安全就地覆写**：`RestoreFileBytesAndSddl`（`FileMode.Create`）与 `ApplyPatch`（`SetLength`）直接截断原 `amdxcffx64.dll` 后再顺序写入，中断后留下头部 `.text` 完好、尾部 `.rdata/.data/.rsrc/.reloc` 缺失或零填充的残缺 DLL（诊断实锤 `DLL: v未知`、`Sig=False`、`Fsr4Lite=False`、`CybomanExact=0/102`、`QualityNativeAa=False`，而 20:28:15 同一文件 `Exact=True`、`P6=1.0x` 完全正常）。
+2. **PE 扫描漏检截断**：`ParsePe64Layout` 将越界节区静默钳制为 0，`ScanAmdxcffx` 未做全节区与导出/资源/重定位目录完整性校验，将残缺 DLL 误判为 `OriginalPatchable`。
+3. **坏备份污染锁死**：`ApplyPatch` 未拦截无版本/残缺 DLL，将其备份为 `amdxcffx64.unknown.<sha>.orig.dll` 并覆盖 `guard_state.json`，导致后续点击恢复一直写回坏备份。
+4. **UI 哑巴禁用键**：`Exact` / `Lite` 变灰后 WPF 默认屏蔽 `ToolTip`，且无点击原因弹窗；P6 不可用时旋钮仍显示旧保存倍率 `1.0×`；刷新日志未记录 DLL 版本与各补丁状态摘要。
+
+### 修复方案（已完成）
+- [x] 新增 `NativeWin32.AtomicReplaceFile`（`MoveFileExW`）与 `GrantTemporaryAdminDirWrite`，将 `ApplyPatch`、`RestoreFileBytesAndSddl` 与备份创建全部改为同目录临时文件写入 + `Flush` + 完整性/SHA256 校验 + 安全替换。
+- [x] 新增 `DriverEngine.ValidatePe64Integrity` 全节区及目录完整性校验、`PatchScanState.Corrupted` 状态与 `ApplyPatch` 防污染闸门（拦截 `Corrupted`、无版本号、以及已有有效签名原版备份时的无签名异常文件）。
+- [x] 增强 `FindMatchingSignedOriginalBackup` 支持 PE 头指纹匹配（为丢失 `.rsrc` 版本资源的损坏 DLL 精准找回历史 WHQL 签名原版备份），新增 `RepairCorruptedDriver` 与 `CleanupCorruptedBackups`。
+- [x] 修复 UI：`Exact`/`Lite` 与旋钮不可用时保留点击交互以弹出原因/补全/修复弹层，开启 `ToolTipService.SetShowOnDisabled`，损坏态启动自动弹出「一键修复原版驱动」，并增强日志与诊断报告（DLL 大小、备份列表、`boot_recover.log` 前置）。
+- [x] 新增在线更新连通提示：检查更新、一键升级与缺 `.pak` 补全失败时明确提示需网络能连通 GitHub，否则请直接获取最新版压缩包覆盖安装。

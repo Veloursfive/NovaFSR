@@ -479,6 +479,33 @@ namespace NovaFSR
             ApplyFileSddl(filePath, tempSddl);
         }
 
+        public static void GrantTemporaryAdminDirWrite(string dirPath)
+        {
+            // Owner = Builtin Administrators (BA), DACL = Protected: Admin/System Full, Users/Everyone/AllAppPackages Read+Exec
+            const string tempDirSddl = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)(A;;0x1200a9;;;WD)(A;;0x1200a9;;;AC)";
+            ApplyFileSddl(dirPath, tempDirSddl);
+        }
+
+        private const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+        private const uint MOVEFILE_WRITE_THROUGH = 0x8;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        public static void AtomicReplaceFile(string sourceTempPath, string destPath)
+        {
+            if (string.IsNullOrWhiteSpace(sourceTempPath))
+                throw new ArgumentException("临时源文件路径不能为空");
+            if (string.IsNullOrWhiteSpace(destPath))
+                throw new ArgumentException("目标文件路径不能为空");
+
+            if (!MoveFileExW(sourceTempPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, string.Format("替换文件失败 ({0} -> {1}, Win32={2})", sourceTempPath, destPath, err));
+            }
+        }
+
         // ==================== Authenticode & Windows Catalog Signature Verification ====================
         private static readonly Guid WINTRUST_ACTION_GENERIC_VERIFY_V2 =
             new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");

@@ -15,6 +15,9 @@
 | FB-007 | 2026-12-26 | v1.5.1 | 开机自愈计划任务 (`DriverEngine` / `MainWindow`) | 安全软件拦截 `schtasks.exe /Create` 导致「注册开机自愈计划任务异常：拒绝访问」 | 高 | 已修复 (v1.5.2) |
 | FB-008 | 2026-12-26 | v1.5.1 | Win11 智能应用控制 (`DriverEngine` / `MainWindow`) | Win11 SAC 拦截加载未签名 `amdxcffx64.dll` 导致弹窗「此应用的一部分已被阻止」且 FSR 升频未激活 | 高 | 已修复 (v1.5.2) |
 | FB-009 | 2026-12-26 | v1.5.1 | 核显干扰与双卡/状态污染恢复死循环 (`DriverEngine` / `MainWindow`) | Ryzen CPU 自带核显与独显并存（各自独立 DriverStore）导致误切与 `guard_state.json` 错位，点「恢复原版驱动」提示 SHA256 一致但仍亮黄灯 | 高 | 已修复 (v1.5.2) |
+| FB-010 | 2026-12-27 | v1.5.2 | 单游戏配置覆盖与旧驱动残留 (`DriverEngine` / `MainWindow`) | 全局 `UMD\FsrOverride` 已开启且 SAC 已关闭，但 Adrenalin 单游戏 `User.blb` 覆盖 `FsrOverride=0` 或旧驱动残留导致游戏内 FSR 4 未生效（清理重装驱动后恢复） | 中高 | 已修复 (v1.5.3) |
+| FB-011 | 2026-12-27 | v1.5.2 | 改显卡型号 (`GpuSpoofEngine` / `DriverEngine`) | RX 9070 XT（`DEV_7550` 多型号共用 ID）INF 原型号反查使用子串模糊匹配，可能误判为 `RX 9070` / `ModifiedExternally` 导致锁定改名功能 | 中 | 已修复 (v1.5.3) |
+| FB-012 | 2026-12-27 | v1.5.2 | 字体渲染与 UI 细节 (`MainWindow` / `NativeWin32` / `TitaniumControls` / `KnobAcousticEngine` / `build.ps1`) | v1.5.2 字体发虚/有毛边刺眼（非 `MacGlass` 主题被强行套用全窗口透明 DWM 表面导致硬件 ClearType 静默失效，且上一版在无 ClearType 的 125% DPI 下切 `Display` 模式产生 1px 硬锯齿；叠加 20+ 处中文 UI 误绑 `Serif`/`Noto Serif SC`、无 hinting 字体抢占 `Microsoft YaHei UI`、旋钮 1px 偏移 `KnobScaleShadow` 白边重影及容器阴影/位图缓存）；另排查修复顶栏芯片底边重影、音效试听静音竞态、窄窗 5 芯片拥挤、外观切换丢失工具页状态及 `app.manifest` 版本失步 | 高 | 已修复 (v1.5.3) |
 
 ---
 
@@ -210,3 +213,99 @@ Windows 11「智能应用控制（Smart App Control / SAC）」在内核策略�
 - [x] `RestoreOriginal` 增加 `preferredGpu` 参数并在 `ExecuteRestoreAsync()` 传入 `_selectedGpu`；若选中卡处于 `Patched`/`Corrupted` 且与 `state.TargetPath` 不同，直接针对选中卡自动匹配 WHQL 签名原版备份恢复。
 - [x] 全分支闭环兜底：`currentSha == state.OriginalSha256`、`currentSha != state.PatchedSha256`、`backupSha != state.OriginalSha256` 全部接入 `HasAnyPatchResidual` 全子项残留校验与 `FindMatchingSignedOriginalBackup` 自动找回，彻底杜绝假恢复与状态死锁。
 - [x] 加固 `HasRecoverableBackupFor` 路径匹配与签名校验，`ApplyPatch` 增加局部补丁残留防污染拦截，并在 `ExecuteFallbackRestoreWithBackup` 中同步更新 `PnpDeviceId`。
+
+---
+
+## [FB-010] 全局 `UMD\FsrOverride` 已开且 SAC 关闭，但游戏内 FSR 4 未生效（清理重装驱动后恢复）
+
+- **反馈日期**：2026-12-27
+- **涉及版本**：v1.5.2
+- **模块**：单游戏配置覆盖检测与排障（`src/DriverEngine.cs` / `src/MainWindow.cs` / `使用说明.txt`）
+- **状态**：已修复 (v1.5.3)
+- **优先级**：中高
+
+### 问题现象
+用户反馈（RX 9070 XT `DEV_7550&SUBSYS_2435148C&REV_C0` / 驱动 26.12.1 / Win11 24H2 `26100.0` / NovaFSR v1.5.2）：诊断报告显示 `SmartAppControl: Off`、全局 `0002\UMD\FsrOverride: Enabled`，`guard.log` 确认补丁（`P2=0x219979` / `P3=True` / `P5=rx9000(102/102)` / `P6=1.0x`，且此前亦测过纯 `P2+P3`、`1.5x`）均正常写入 `u0206916.inf...\B026907\amdxcffx64.dll`（`v2.4.0.4541`），但游戏内 FSR 4 升频依旧无效；使用 AMD 驱动清理工具彻底卸载重装驱动后立刻恢复正常。
+
+### 根因定位
+1. **单游戏配置 `User.blb` 静默覆盖全局 `UMD\FsrOverride`（反汇编实锤）**：
+   - 在 `amdxc64.dll` 函数 `0x26B1A0` 内，驱动先于 `0x26B453` 读取全局注册表 `HKLM\...\UMD\FsrOverride`（写入 `[rbx + 0x2B54]`），紧接着在 `0x26B8E4` / `0x26B8F1` → `0x26E4C0` → `0x26F0E0`（`0x26FA6B`）解析 `%LOCALAPPDATA%\ATI\ACE\APL\User.blb`（BWJE 二进制格式，记录对齐步长 `(vlen + 0x1B) & ~7`）里的单游戏配置；
+   - 若该游戏在 Adrenalin 中固化了 `FsrOverride = "0x0300::0;;"`，会直接将 `[r14 + 0x2B54]` 覆盖回 `0`，随后 `UpdateFfxApiProvider` 包装器（`0x147D0F: cmp dword ptr [rax + 0x27AC], 1`）静默返回 `E_NOTIMPL (0x80004001)`，完全不调用 `amdxcffx64.dll`（若命中驱动内置 `atiapfxx.blb` 的 `FsrOvr_BListed = 1` 同理，位于 `0x26FBD8`）。
+2. **旧驱动与配置残留污染（非核心补丁 Bug）**：
+   - 该机原诊断报告可见独显 Class 注册表项已排至 `\0002`、双 DriverStore 共存（`u0206916` 独显 + `u0206915` 核显）、多次清理着色器缓存均跳过 24~54 个占用文件，且 `boot_recover.log` 记录 `20:54` / `23:38` / `00:08` 曾 3 次在打补丁后重启触发开机自愈还原（最后两次 `00:12` / `00:31` 期间未重启仍无效）。
+   - 普通卸载/覆盖重装不会清除 `User.blb`，而 AMD Cleanup Utility / DDU 彻底清理重装将旧 `User.blb`、服务、缓存与注册表一并重置后立即恢复。
+3. **v1.5.2 检测与诊断盲区**：
+   - 当前仅检测/写入全局 `UMD\FsrOverride`，未解析 `%LOCALAPPDATA%\ATI\ACE\APL\User.blb` 中是否存在单游戏 `FsrOverride=0` 覆盖，导致报告全绿但实际被单游戏配置拦住；
+   - 顺带核实 `amdxcffx64.dll` 在 P2（`0x21A579`）之前存在硬门禁 `0x21A556`（`cmp dword ptr [rsp + 0x68], 0x21b`，强制要求游戏 `amd_fidelityfx_dx12.dll` 签名公钥编码长度为 539 字节 / RSA-4096），而 `ScanGameDirectoryForFsr` 尚未标注非 RSA-4096 自签名 DLL 风险。
+
+### 临时应对方案（客服回复口径）
+- 打开 AMD Adrenalin →「游戏 → 游戏」重置对应游戏的配置文件，或退出 Adrenalin 后删除/重命名 `%LOCALAPPDATA%\ATI\ACE\APL\User.blb` 并重启 Adrenalin；
+- 若仍无效，使用 **AMD Cleanup Utility** 或 **DDU** 彻底清理后重新安装 Adrenalin 26.10.1 及以上驱动（最小化/仅驱动安装需在 NovaFSR「工具」开启 `UMD\FsrOverride`）；
+- 启用补丁后**不要重启电脑**（重启会触发开机自愈还原），并在「工具」开启「超分模型水印（`MLSR-WATERMARK`）」后彻底重启游戏与启动器核验水印。
+
+### 修复方案（已完成）
+- [x] `DriverEngine` 新增 `%LOCALAPPDATA%\ATI\ACE\APL\User.blb` 只读 BWJE 解析（检测 `FsrOverride=0` 的单游戏覆盖项，带 8 字节对齐扫描兜底）及 `BackupAndResetAdrenalinUserBlb()` 一键备份重置；结果输出至 `--status` 与诊断报告，并在启用确认页/工具页提供警告及一键操作按钮。
+- [x] `NativeWin32.SignatureCheckResult` 与 `DriverEngine.ScanGameDirectoryForFsr` 增加签发证书公钥算法、位数与编码长度检测，明确标注非 RSA-4096（`0x21B` 字节）自签名 DLL 风险。
+- [x] 在内置文档与 `使用说明.txt` 排障章节补充 `User.blb` 单游戏覆盖冲突与 AMD Cleanup Utility / DDU 干净重装驱动指引。
+
+---
+
+## [FB-011] RX 9070 XT（`DEV_7550`）被误判为 `RX 9070` / `ModifiedExternally`
+
+- **反馈日期**：2026-12-27
+- **涉及版本**：v1.5.2
+- **模块**：改显卡型号（`src/GpuSpoofEngine.cs` / `src/DriverEngine.cs`）
+- **状态**：已修复 (v1.5.3)
+- **优先级**：中
+
+### 问题现象
+撼讯 PowerColor RX 9070 XT（`PCI\VEN_1002&DEV_7550&SUBSYS_2435148C&REV_C0`）在诊断报告中被显示为：
+`Display: AMD Radeon RX 9070 XT | OrigHW: AMD Radeon RX 9070 | SpoofState: ModifiedExternally`。
+该误判不影响 FSR 4 补丁识别与写入（`DriverEngine` 按硬件 `DEV_7550` 正常识别为 `rx9000`），但会导致 `CanSpoof=false`，从而在工具页锁死「改为 RX 560」功能。
+
+### 根因定位
+1. `src/GpuSpoofEngine.cs` 的 `FindInfStringKeyByHardwareId`（约 L869-L886）对 INF 设备行使用 `line.IndexOf(target, StringComparison.OrdinalIgnoreCase)` **子串模糊匹配**，而非解析逗号右侧完整 HWID 做精确匹配；对于 `DEV_7550`（RX 9070 XT / 9070 / 9070 GRE 共用同一 `DEV_ID`）的 `u0206916.inf`，一旦 `DeviceDesc` 回退到按 `MatchingDeviceId` 反查，容易串号误命中靠前的 `AMD Radeon RX 9070` 条目，进而让 `InspectGpu` 误判为 `ModifiedExternally`。
+2. 诊断报告当前在 `SpoofState != Original` 时未打印原始 `InfPath`、`MatchingDeviceId`、`DeviceDesc`、`DriverDesc`、`HardwareInformation.AdapterString`，不便一眼区分是旧驱动脏注册表还是 INF 反查串号误判（待用户清理重装驱动后复核新报告即可进一步交叉验证）。
+
+### 临时应对方案（客服回复口径）
+- 若仅使用 FSR 4 补丁加速与倍率调整，可直接忽略该显示（补丁逻辑不受 `SpoofState` 影响）；
+- 若需确认显卡是否为原装 RX 9070 XT，可用 GPU-Z 查看 Shaders 数量（4096 为 RX 9070 XT）；若之前有过改名或多次覆盖装驱动，可通过 AMD Cleanup Utility / DDU 干净重装驱动后复核。
+
+### 修复方案（已完成）
+- [x] 修复 `GpuSpoofEngine.FindInfStringKeyByHardwareId` 为剥离注释后解析 INF 设备行逗号右侧整段 HWID 做精确匹配（按 `SUBSYS+REV` > `matchingDevId` > `SUBSYS` > `DEV+REV` > `DEV` 优先级匹配），避免多型号共用 `DEV_ID` 时串号误判。
+- [x] 增强 `DriverEngine.BuildDiagnosticReport`：在 `SpoofState != Original` 时附加输出原始 `InfPath`、`MatchingDeviceId`、`DeviceDesc`、`DriverDesc` 与 `HardwareInformation.AdapterString`。
+
+---
+
+## [FB-012] v1.5.2 字体模糊与主动排查发现的 UI/并发缺陷
+
+- **反馈日期**：2026-12-27
+- **涉及版本**：v1.5.2
+- **模块**：UI 渲染、布局、音效与配置（`src/MainWindow.cs` / `src/NativeWin32.cs` / `src/TitaniumControls.cs` / `src/KnobAcousticEngine.cs` / `app.manifest`）
+- **状态**：已修复 (v1.5.3)
+- **优先级**：高
+
+### 根因定位
+1. **字体模糊与毛边刺眼（FB-012 核心，实机 Windows 11 2560×1440 125% / 120 DPI 实测与字库核查实锤）**：
+   - **全局透明 DWM 表面静默禁用硬件 ClearType**：`MainWindow()` 与 `NativeWin32.ApplyWindowBackdrop` 对 Default / Hermes / Y2K 三套不透明主题仍无条件设置了 `GlassFrameThickness = -1`、`DwmExtendFrameIntoClientArea(-1)`、`CompositionTarget.BackgroundColor = Transparent`、`Window.Background = Transparent`，导致 WPF 在全窗口透明渲染目标上静默降级为灰度抗锯齿（v1.5.2 原版发虚的底层原因）。
+   - **`TextFormattingMode.Display` 在无 ClearType 与 125% DPI 下严重退化**：上一版在未恢复不透明表面的情况下切换 `Display` 模式，在 125% DPI + 无 ClearType 表面上产生明显 1px 硬锯齿、毛边与笔画粗细不均，实机观感比原版 `Ideal` 更刺眼。
+   - **中文被强行渲染成 `Noto Serif SC`（思源宋体）**：`TitaniumFonts.Serif` 原本将 `Noto Serif SC`、`Georgia` 排在 `Microsoft YaHei UI` 之前，且全项目 20+ 处中文 UI（如「启用 Exact 加速」「原版」「升频模型」「渲染倍率」、弹层/弹窗/文档标题）绑定了 `TitaniumFonts.Serif`；在装有 `Noto Serif SC` 的系统上，12–16px 宋体细横画与尖锐三角衬线在屏幕与彩色按钮上呈现明显毛刺与刺眼感。
+   - **无 hinting 字体抢占微软雅黑回退**：`TitaniumFonts.Sans` 与 `TitaniumFonts.Mono` 优先引用无 TrueType hinting / `gasp` 表的内嵌 `AnthropicSans`/`AnthropicMono` 及 `Noto Sans SC`，在小号（11–14px）UI 文本下开 `Ideal` 偏虚、开 `Display` 锯齿刺眼。
+   - **旋钮 `Viewbox` 内残留 1px 错位白边重影**：`TitaniumKnobControl` 中「渲染倍率」标签（`labelShadow`）与外圈刻度按钮（`CreateScaleLabelButton` 内 `sh`）仍叠加 1–1.2px 偏移的 `KnobScaleShadow` 文本层，在非整数缩放矩阵下呈现明显白边毛刺；叠加此前容器 `DropShadowEffect` 与 `BitmapCache` 导致整体发虚。
+2. **主动排查发现的 5 个未知缺陷**：
+   - `CreateRecessedHeaderChip` 外层 `bd` 设置 `Padding` 导致内层底部边框 `bot` 水平缩进产生底边重影残边；
+   - `KnobAcousticEngine.PlayPreviewSequence` 在后台线程缓存并写回 `IsMuted`，试听期间切换静音复选框会出现竞态回滚；
+   - 顶栏增加「赞助」至 5 个芯片后，在 `Width=680` 窄窗下存在挤压重叠风险；
+   - 切换主题重建 UI 时丢失工具页游戏扫描结果卡片，且未同步 `_isBusy` 禁用态；
+   - `app.manifest` 的 `assemblyIdentity version` 仍停留在 `1.2.1.0`。
+
+### 修复方案（已完成）
+- [x] **恢复非 `MacGlass` 主题不透明窗口表面与硬件 ClearType**：`NativeWin32.ApplyWindowBackdrop` 仅在 `enableAcrylic == true` 时传 `MARGINS(-1)`，不透明主题传 `MARGINS(0)`（Win11 下 `DWMWCP_ROUND` 仍保留系统圆角与阴影）；`MainWindow` 抽出 `ApplyWindowSurfaceAndTextMode()`（在构造、`OnWindowSourceInitialized`、`ApplyAppearanceChange` 调用）：Default / Hermes / Y2K 使用 `GlassFrameThickness = 0`（Win10 兜底 `0,0,0,1`）、不透明 `ChassisBrush()` 与对应不透明 `CompositionTarget.BackgroundColor`，启用 `TextFormattingMode.Ideal` + `TextRenderingMode.ClearType`；`MacGlass` 主题使用透明表面 + `TextFormattingMode.Ideal` + `TextRenderingMode.Grayscale`；全项目彻底移除 `TextFormattingMode.Display`、`TextHintingMode.Fixed` 与 `RenderOptions.SetClearTypeHint`。
+- [x] **修复次级弹窗字体模式**：`CreateTitaniumModalWindow`（`AllowsTransparency = true`）改为 `TextFormattingMode.Ideal` + `TextRenderingMode.Grayscale`，移除 `TextFormattingMode.Display`。
+- [x] **完整保留 Claude（Anthropic）字体家族**：`build.ps1` 重新打包全部 12 个 `AnthropicSans`/`AnthropicSerif`/`AnthropicMono` `.ttf` 字体；`TitaniumFonts` 恢复 `AnthropicSans` / `AnthropicSerif` / `AnthropicMono`（含 `Noto Sans SC` / `Noto Serif SC` / `Microsoft YaHei UI` 回退链），并恢复原版标题/按钮的 `TitaniumFonts.Serif` 视觉风格；移除 `brandText`/`_lcdDeviceName`/`_ratioText` 的局部 `Grayscale` 覆盖，统一继承窗口的 `Ideal + ClearType`（`MacGlass` 与弹窗下为 `Ideal + Grayscale`）。
+- [x] **清除旋钮错位白边重影**：删除 `TitaniumKnobControl` 中「渲染倍率」下方的 `labelShadow` 与 `CreateScaleLabelButton` 中的 `sh` 偏移重影 `TextBlock`，并保留 `_lcdOuter`、`_overlaySheet`、`WrapTitaniumModalChrome` 兄弟阴影解耦、无 `BitmapCache` 与 `UseLayoutRounding`/`SnapsToDevicePixels`。
+- [x] `CreateRecessedHeaderChip` 将 `Padding` 移至内层 `bot`，彻底消除底边内缩重影。
+- [x] 移除 `KnobAcousticEngine.PlayPreviewSequence` 中读写 `IsMuted` 的竞态逻辑。
+- [x] 顶栏「外观」右侧新增「赞助」芯片与双列像素级对齐收款码弹层（`512×512` 居中裁切 PNG，微信绿 `#07C160` + 支付宝蓝 `#1678FF`），并在 `ApplyResponsiveLayout` 增加 `width < 760` 窄窗芯片紧凑布局。
+- [x] 缓存 `_lastDiagReports` 并在 `BuildToolsSheetContent` 重建时自动重绘；`ApplyAppearanceChange` 末尾同步 `_isBusy` 禁用态。
+- [x] 同步 `app.manifest` 版本号至 `1.5.2.0`。

@@ -25,6 +25,9 @@ namespace NovaFSR
         public string StatusText { get; set; }
         public string SignerSubject { get; set; }
         public string SignerCommonName { get; set; }
+        public string PublicKeyAlgorithm { get; set; }
+        public int PublicKeySizeBits { get; set; }
+        public int PublicKeyEncodedBytes { get; set; }
     }
 
     public static class NativeWin32
@@ -106,12 +109,14 @@ namespace NovaFSR
             if (hwnd == IntPtr.Zero) return false;
             try
             {
+                int m = enableAcrylic ? -1 : 0;
+                int bottom = enableAcrylic ? -1 : (IsWindows11OrGreater() ? 0 : 1);
                 var margins = new MARGINS
                 {
-                    cxLeftWidth = -1,
-                    cxRightWidth = -1,
-                    cyTopHeight = -1,
-                    cyBottomHeight = -1
+                    cxLeftWidth = m,
+                    cxRightWidth = m,
+                    cyTopHeight = m,
+                    cyBottomHeight = bottom
                 };
                 DwmExtendFrameIntoClientArea(hwnd, ref margins);
 
@@ -919,15 +924,40 @@ namespace NovaFSR
 
         private static void ExtractCertSigner(string signedFilePath, SignatureCheckResult res)
         {
+            X509Certificate cert = null;
             try
             {
-                var cert = X509Certificate.CreateFromSignedFile(signedFilePath);
-                var cert2 = new X509Certificate2(cert);
-                res.SignerSubject = cert2.Subject ?? "";
-                res.SignerCommonName = cert2.GetNameInfo(X509NameType.SimpleName, false) ?? "";
-                cert2.Dispose();
+                cert = X509Certificate.CreateFromSignedFile(signedFilePath);
+                using (var cert2 = new X509Certificate2(cert))
+                {
+                    res.SignerSubject = cert2.Subject ?? "";
+                    res.SignerCommonName = cert2.GetNameInfo(X509NameType.SimpleName, false) ?? "";
+                    try
+                    {
+                        var pk = cert2.PublicKey;
+                        if (pk != null)
+                        {
+                            if (pk.Oid != null && !string.IsNullOrWhiteSpace(pk.Oid.FriendlyName))
+                                res.PublicKeyAlgorithm = pk.Oid.FriendlyName;
+                            else if (pk.Oid != null)
+                                res.PublicKeyAlgorithm = pk.Oid.Value ?? "";
+                            if (pk.EncodedKeyValue != null && pk.EncodedKeyValue.RawData != null)
+                                res.PublicKeyEncodedBytes = pk.EncodedKeyValue.RawData.Length;
+                            if (pk.Key != null)
+                                res.PublicKeySizeBits = pk.Key.KeySize;
+                        }
+                    }
+                    catch { }
+                }
             }
             catch { }
+            finally
+            {
+                if (cert != null)
+                {
+                    try { cert.Dispose(); } catch { }
+                }
+            }
         }
 
         private static string FormatTrustError(uint code)

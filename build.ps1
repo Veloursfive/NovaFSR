@@ -194,6 +194,12 @@ if (Test-Path -LiteralPath $ThemesDir) {
         $resEntries += @{ Key = ("themes/" + $_.Name.ToLowerInvariant()); Path = $_.FullName }
     }
 }
+$SponsorDir = Join-Path $RootDir "assets\sponsor"
+if (Test-Path -LiteralPath $SponsorDir) {
+    Get-ChildItem -LiteralPath $SponsorDir -File | Sort-Object Name | ForEach-Object {
+        $resEntries += @{ Key = ("sponsor/" + $_.Name.ToLowerInvariant()); Path = $_.FullName }
+    }
+}
 if ($resEntries.Count -gt 0) {
     $rw = New-Object System.Resources.ResourceWriter($TempResources)
     try {

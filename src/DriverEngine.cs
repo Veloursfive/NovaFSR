@@ -115,13 +115,18 @@ namespace NovaFSR
         public bool Available { get; set; }
         public bool SupportsCustomRatios { get; set; }
         public bool AlreadyPatched { get; set; }
+        public bool AllModesPatched { get; set; }
         public float ActiveRatio { get; set; }
+        public int ActivePercent { get; set; }
         public int PatchRawOffset { get; set; }
         public uint PatchRva { get; set; }
         public byte OriginalByte { get; set; }
         public byte PatchedByte { get; set; }
         public int QualityDisp32Raw { get; set; }
         public uint QualityInsNextRva { get; set; }
+        public int[] BranchDisp32Raw { get; set; }
+        public uint[] BranchInsNextRva { get; set; }
+        public uint[] BranchOrigFloatRva { get; set; }
         public uint NativeFloatRva { get; set; }
         public uint OriginalFloatRva { get; set; }
         public int FloatSlotRaw { get; set; }
@@ -200,6 +205,7 @@ namespace NovaFSR
         public string RuleName { get; set; }
         public string PatchedAtUtc { get; set; }
         public bool BootTaskArmed { get; set; }
+        public string LastAutoRecoveredUtc { get; set; }
     }
 
     public class UserSettings
@@ -210,6 +216,8 @@ namespace NovaFSR
         public bool EnableDeltaForceCrashFix { get; set; }
         public bool EnableQualityNativeAa { get; set; }
         public double QualityScaleRatio { get; set; }
+        public int RenderScalePercent { get; set; }
+        public int SettingsSchemaVersion { get; set; }
         public bool EnableFsr4LiteModel { get; set; }
         public string Fsr4ModelMode { get; set; }
         public string SelectedPnpDeviceId { get; set; }
@@ -223,11 +231,26 @@ namespace NovaFSR
         public string CustomWallpaperPath { get; set; }
         public double CustomWallpaperOpacity { get; set; }
 
+        public int GetEffectiveScalePercent()
+        {
+            if (RenderScalePercent >= DriverEngine.MinScalePercent && RenderScalePercent <= DriverEngine.MaxScalePercent)
+                return DriverEngine.ClampScalePercent(RenderScalePercent);
+            if (QualityScaleRatio >= 0.99 && QualityScaleRatio <= 3.05)
+                return DriverEngine.ScaleRatioToPercent((float)QualityScaleRatio);
+            return EnableQualityNativeAa ? 100 : DriverEngine.DefaultScalePercent;
+        }
+
+        public void SetEffectiveScalePercent(int pct)
+        {
+            int clamped = DriverEngine.ClampScalePercent(pct);
+            RenderScalePercent = clamped;
+            QualityScaleRatio = DriverEngine.PercentToScaleRatio(clamped);
+            EnableQualityNativeAa = (clamped >= 100);
+        }
+
         public float GetEffectiveQualityRatio()
         {
-            if (QualityScaleRatio >= 0.99 && QualityScaleRatio <= 1.51)
-                return DriverEngine.NormalizeQualityScaleRatio(QualityScaleRatio);
-            return EnableQualityNativeAa ? 1.0f : 1.5f;
+            return DriverEngine.PercentToScaleRatio(GetEffectiveScalePercent());
         }
 
         public Fsr4ModelMode GetEffectiveModelMode()
@@ -254,11 +277,13 @@ namespace NovaFSR
             return new UserSettings
             {
                 RiskAcknowledged = false,
-                EnableBootSelfHeal = true,
+                EnableBootSelfHeal = false,
                 AutoCleanShaderCache = false,
                 EnableDeltaForceCrashFix = true,
                 EnableQualityNativeAa = false,
                 QualityScaleRatio = 1.5,
+                RenderScalePercent = DriverEngine.DefaultScalePercent,
+                SettingsSchemaVersion = 2,
                 EnableFsr4LiteModel = false,
                 Fsr4ModelMode = "Default",
                 SelectedPnpDeviceId = "",
@@ -310,6 +335,30 @@ namespace NovaFSR
         public string SignerName { get; set; }
         public string Verdict { get; set; }
         public bool IsVendorSignedCandidate { get; set; }
+        public int PublicKeyBits { get; set; }
+        public bool IsNonRsa4096Risk { get; set; }
+    }
+
+    public class UserBlbFsrOverrideEntry
+    {
+        public string ProfileName { get; set; }
+        public string RawValue { get; set; }
+        public bool IsDisabled { get; set; }
+    }
+
+    public class UserBlbInspectionResult
+    {
+        public string FilePath { get; set; }
+        public bool Exists { get; set; }
+        public bool ParsedOk { get; set; }
+        public int TotalEntries { get; set; }
+        public List<UserBlbFsrOverrideEntry> DisabledProfiles { get; set; }
+        public string Summary { get; set; }
+
+        public UserBlbInspectionResult()
+        {
+            DisabledProfiles = new List<UserBlbFsrOverrideEntry>();
+        }
     }
 
     public class DriverUpdateGuardInfo
@@ -322,7 +371,7 @@ namespace NovaFSR
     public static class DriverEngine
     {
         public const string AppName = "NovaFSR";
-        public const string AppVersion = "1.5.2";
+        public const string AppVersion = "1.5.3";
         public const string AuthorName = "时一Five";
         public const string BootTaskName = @"\NovaFSR_BootSelfHeal";
 
@@ -679,6 +728,8 @@ namespace NovaFSR
             }
         }
 
+        public static bool PendingDisarmMigratedBootTask;
+
         public static UserSettings LoadSettings()
         {
             string[] candidates = new[] { SettingsFile, LegacySettingsFile };
@@ -696,6 +747,18 @@ namespace NovaFSR
                             s.EnableDeltaForceCrashFix = true;
                         if (raw.IndexOf("QualityScaleRatio", StringComparison.OrdinalIgnoreCase) < 0)
                             s.QualityScaleRatio = s.EnableQualityNativeAa ? 1.0 : 1.5;
+                        if (raw.IndexOf("RenderScalePercent", StringComparison.OrdinalIgnoreCase) < 0)
+                            s.RenderScalePercent = s.GetEffectiveScalePercent();
+                        else
+                            s.RenderScalePercent = ClampScalePercent(s.RenderScalePercent);
+                        bool needSaveMigration = false;
+                        if (s.SettingsSchemaVersion < 2)
+                        {
+                            s.EnableBootSelfHeal = false;
+                            s.SettingsSchemaVersion = 2;
+                            needSaveMigration = true;
+                            PendingDisarmMigratedBootTask = true;
+                        }
                         if (raw.IndexOf("WallpaperBlurRadius", StringComparison.OrdinalIgnoreCase) < 0)
                             s.WallpaperBlurRadius = 18.0;
                         if (raw.IndexOf("GlassDarkness", StringComparison.OrdinalIgnoreCase) < 0)
@@ -717,6 +780,8 @@ namespace NovaFSR
                             s.CustomWallpaperOpacity = 0.45;
                         if (s.CustomWallpaperOpacity < 0.15) s.CustomWallpaperOpacity = 0.15;
                         if (s.CustomWallpaperOpacity > 0.85) s.CustomWallpaperOpacity = 0.85;
+                        if (needSaveMigration)
+                            SaveSettings(s);
                         return s;
                     }
                 }
@@ -1588,13 +1653,37 @@ namespace NovaFSR
             return stub;
         }
 
+        public const int MinScalePercent = 33;
+        public const int MaxScalePercent = 100;
+        public const int DefaultScalePercent = 67;
+
+        public static int ClampScalePercent(int pct)
+        {
+            if (pct < MinScalePercent) return MinScalePercent;
+            if (pct > MaxScalePercent) return MaxScalePercent;
+            return pct;
+        }
+
+        public static float PercentToScaleRatio(int pct)
+        {
+            int c = ClampScalePercent(pct);
+            if (c == 33) return 3.0f;
+            if (c == 50) return 2.0f;
+            if (c == 67) return 1.5f;
+            if (c == 100) return 1.0f;
+            return (float)(100.0 / c);
+        }
+
+        public static int ScaleRatioToPercent(float ratio)
+        {
+            if (ratio <= 1.005f) return 100;
+            if (ratio >= 2.99f) return 33;
+            return ClampScalePercent((int)Math.Round(100.0 / ratio));
+        }
+
         public static float NormalizeQualityScaleRatio(double ratio)
         {
-            double clamped = Math.Max(1.0, Math.Min(1.5, ratio));
-            double snapped = Math.Round(clamped * 10.0, MidpointRounding.AwayFromZero) / 10.0;
-            if (snapped < 1.0) snapped = 1.0;
-            if (snapped > 1.5) snapped = 1.5;
-            return (float)snapped;
+            return PercentToScaleRatio(ScaleRatioToPercent((float)ratio));
         }
 
         private static QualityNativeAaSite ScanQualityToNativeAa(byte[] data, List<PeSectionRange> execSections)
@@ -1604,8 +1693,10 @@ namespace NovaFSR
                 Available = false,
                 SupportsCustomRatios = false,
                 AlreadyPatched = false,
+                AllModesPatched = false,
                 ActiveRatio = 1.5f,
-                StatusSummary = "当前驱动未适配质量档倍率覆写"
+                ActivePercent = DefaultScalePercent,
+                StatusSummary = "当前驱动未适配全档位渲染比例覆写"
             };
             if (data == null || execSections == null || execSections.Count == 0)
                 return site;
@@ -1619,22 +1710,33 @@ namespace NovaFSR
             ParseMaskPattern("85 C9 74 ?? 83 E9 01 74 ?? 83 E9 01 74 ?? 83 E9 01 74 ?? 83 F9 01 74 ?? 0F 57 C0 C3", out pat, out mask);
 
             var valid = new List<QualityNativeAaSite>();
+            int[] dispOffsets = new int[] { 3, 8, 13, 18, 23 };
             foreach (var sec in execSections)
             {
                 int secEnd = sec.RawOffset + sec.RawSize;
                 var hits = SearchInRange(data, sec.RawOffset, sec.RawSize, pat, mask);
                 foreach (int h in hits)
                 {
-                    if (h + 9 >= secEnd) continue;
-                    sbyte d0 = unchecked((sbyte)data[h + 3]);
-                    sbyte d1 = unchecked((sbyte)data[h + 8]);
-                    int t0Raw = h + 4 + d0;
-                    int t1Raw = h + 9 + d1;
+                    if (h + 24 >= secEnd) continue;
 
-                    if (t0Raw < sec.RawOffset || t0Raw + 9 > secEnd) continue;
-                    if (t1Raw < sec.RawOffset || t1Raw + 9 > secEnd) continue;
+                    int[] tRaw = new int[5];
+                    bool targetsInBounds = true;
+                    for (int bi = 0; bi < 5; bi++)
+                    {
+                        sbyte d = unchecked((sbyte)data[h + dispOffsets[bi]]);
+                        tRaw[bi] = h + dispOffsets[bi] + 1 + d;
+                        if (tRaw[bi] < sec.RawOffset || tRaw[bi] + 9 > secEnd)
+                        {
+                            targetsInBounds = false;
+                            break;
+                        }
+                    }
+                    if (!targetsInBounds) continue;
 
-                    // Target 0 (NATIVE-AA): movss xmm0, [rip+disp32]; ret -> 1.0f (0x3F800000)
+                    int t0Raw = tRaw[0];
+                    int t1Raw = tRaw[1];
+
+                    // Target 0 (NATIVE-AA): movss xmm0, [rip+disp32]; ret
                     if (data[t0Raw] != 0xF3 || data[t0Raw + 1] != 0x0F || data[t0Raw + 2] != 0x10 || data[t0Raw + 3] != 0x05 || data[t0Raw + 8] != 0xC3)
                         continue;
 
@@ -1642,7 +1744,7 @@ namespace NovaFSR
                     uint c0Rva = (uint)((long)(t0Rva + 8) + BitConverter.ToInt32(data, t0Raw + 4));
                     int c0Raw = PeRvaToRaw(allSections, c0Rva);
                     if (c0Raw < 0 || c0Raw + 4 > data.Length) continue;
-                    if (BitConverter.ToUInt32(data, c0Raw) != 0x3F800000u) continue; // 1.0f
+                    uint c0Bits = BitConverter.ToUInt32(data, c0Raw);
 
                     int newDisp1 = t0Raw - (h + 9);
                     if (newDisp1 < -128 || newDisp1 > 127) continue;
@@ -1650,7 +1752,7 @@ namespace NovaFSR
                     int patchRaw = h + 8;
                     uint patchRva = sec.VirtualAddress + (uint)(patchRaw - sec.RawOffset);
 
-                    if (t1Raw == t0Raw)
+                    if (t1Raw == t0Raw && c0Bits == 0x3F800000u)
                     {
                         // Legacy v1.4.3 patched: je Quality jumped straight to NativeAA (1.0f)
                         valid.Add(new QualityNativeAaSite
@@ -1658,34 +1760,119 @@ namespace NovaFSR
                             Available = true,
                             SupportsCustomRatios = false,
                             AlreadyPatched = true,
+                            AllModesPatched = false,
                             ActiveRatio = 1.0f,
+                            ActivePercent = 100,
                             PatchRawOffset = patchRaw,
                             PatchRva = patchRva,
                             OriginalByte = 0,
                             PatchedByte = unchecked((byte)(sbyte)newDisp1),
-                            StatusSummary = string.Format("已生效（质量档 1.5x→1.0x · RVA 0x{0:X}）", patchRva)
+                            StatusSummary = string.Format("已生效（旧版质量档 100% · 1.00× · RVA 0x{0:X}）", patchRva)
                         });
+                        continue;
                     }
-                    else
+
+                    // Validate all 5 targets are movss xmm0, [rip+disp32]; ret
+                    bool allMovssOk = true;
+                    uint[] tRva = new uint[5];
+                    uint[] insNextRva = new uint[5];
+                    int[] dispRaw = new int[5];
+                    uint[] cRva = new uint[5];
+                    int[] cRaw = new int[5];
+                    uint[] cBits = new uint[5];
+                    float[] cVal = new float[5];
+                    for (int bi = 0; bi < 5; bi++)
                     {
-                        // Target 1 (QUALITY): movss xmm0, [rip+disp32]; ret
-                        if (data[t1Raw] != 0xF3 || data[t1Raw + 1] != 0x0F || data[t1Raw + 2] != 0x10 || data[t1Raw + 3] != 0x05 || data[t1Raw + 8] != 0xC3)
-                            continue;
-
-                        uint t1Rva = sec.VirtualAddress + (uint)(t1Raw - sec.RawOffset);
-                        uint qualityNextRva = t1Rva + 8;
-                        uint c1Rva = (uint)((long)qualityNextRva + BitConverter.ToInt32(data, t1Raw + 4));
-                        int c1Raw = PeRvaToRaw(allSections, c1Rva);
-                        if (c1Raw < 0 || c1Raw + 4 > data.Length) continue;
-                        uint c1Bits = BitConverter.ToUInt32(data, c1Raw);
-                        float c1Val = BitConverter.ToSingle(data, c1Raw);
-
-                        if (c1Bits == 0x3FC00000u) // Original 1.5f
+                        int tr = tRaw[bi];
+                        if (data[tr] != 0xF3 || data[tr + 1] != 0x0F || data[tr + 2] != 0x10 || data[tr + 3] != 0x05 || data[tr + 8] != 0xC3)
                         {
-                            // Reserve .text slack [32..47] (P3 uses [0..31]) for 4-byte "NFSR" magic + float32 ratio
+                            allMovssOk = false;
+                            break;
+                        }
+                        tRva[bi] = sec.VirtualAddress + (uint)(tr - sec.RawOffset);
+                        dispRaw[bi] = tr + 4;
+                        insNextRva[bi] = tRva[bi] + 8;
+                        cRva[bi] = (uint)((long)insNextRva[bi] + BitConverter.ToInt32(data, tr + 4));
+                        cRaw[bi] = PeRvaToRaw(allSections, cRva[bi]);
+                        if (cRaw[bi] < 0 || cRaw[bi] + 4 > data.Length)
+                        {
+                            allMovssOk = false;
+                            break;
+                        }
+                        cBits[bi] = BitConverter.ToUInt32(data, cRaw[bi]);
+                        cVal[bi] = BitConverter.ToSingle(data, cRaw[bi]);
+                    }
+                    if (!allMovssOk) continue;
+
+                    bool allOrigMatch =
+                        cBits[0] == 0x3F800000u && // 1.0f (NATIVE-AA)
+                        cBits[1] == 0x3FC00000u && // 1.5f (QUALITY)
+                        cBits[2] == 0x3FD9999Au && // 1.7f (BALANCED)
+                        cBits[3] == 0x40000000u && // 2.0f (PERFORMANCE)
+                        cBits[4] == 0x40400000u;   // 3.0f (ULTRA_PERFORMANCE)
+
+                    if (allOrigMatch)
+                    {
+                        // Reserve .text slack [32..47] (P3 uses [0..31]) for 4-byte "NFSA" magic + float32 ratio
+                        int slackBase = ((sec.RawOffset + (int)sec.VirtualSize) + 15) & ~15;
+                        int slotRaw = slackBase + 32;
+                        bool supportsCustom = false;
+                        if (slotRaw >= sec.RawOffset && slotRaw + 16 <= secEnd)
+                        {
+                            bool allZero = true;
+                            for (int k = 0; k < 16; k++)
+                            {
+                                if (data[slotRaw + k] != 0) { allZero = false; break; }
+                            }
+                            supportsCustom = allZero;
+                        }
+
+                        uint slotRva = sec.VirtualAddress + (uint)(slotRaw - sec.RawOffset);
+                        uint newVirtSize = Math.Max(sec.VirtualSize, (uint)((slotRaw - sec.RawOffset) + 16));
+
+                        valid.Add(new QualityNativeAaSite
+                        {
+                            Available = true,
+                            SupportsCustomRatios = supportsCustom,
+                            AlreadyPatched = false,
+                            AllModesPatched = false,
+                            ActiveRatio = 1.5f,
+                            ActivePercent = DefaultScalePercent,
+                            PatchRawOffset = patchRaw,
+                            PatchRva = patchRva,
+                            OriginalByte = data[patchRaw],
+                            PatchedByte = unchecked((byte)(sbyte)newDisp1),
+                            QualityDisp32Raw = dispRaw[1],
+                            QualityInsNextRva = insNextRva[1],
+                            BranchDisp32Raw = dispRaw,
+                            BranchInsNextRva = insNextRva,
+                            BranchOrigFloatRva = cRva,
+                            NativeFloatRva = cRva[0],
+                            OriginalFloatRva = cRva[1],
+                            FloatSlotRaw = slotRaw,
+                            FloatSlotRva = slotRva,
+                            TextSectionHeaderOff = sec.HeaderOffset,
+                            TextOriginalVirtualSize = sec.VirtualSize,
+                            TextNewVirtualSize = newVirtSize,
+                            StatusSummary = supportsCustom
+                                ? "就绪（支持全档 33%–100% 自定义）"
+                                : "就绪（仅支持 100%）"
+                        });
+                        continue;
+                    }
+
+                    // New v1.5.3 all-modes unified patch: all 5 branches point to same "NFSA" slot (or same 1.0f constant)
+                    bool allSameTarget = (cRva[0] == cRva[1] && cRva[1] == cRva[2] && cRva[2] == cRva[3] && cRva[3] == cRva[4]);
+                    bool isNfsaSlot = (cRaw[1] >= 4 &&
+                        data[cRaw[1] - 4] == 0x4E && data[cRaw[1] - 3] == 0x46 &&
+                        data[cRaw[1] - 2] == 0x53 && data[cRaw[1] - 1] == 0x41);
+                    if (allSameTarget && cVal[1] >= 0.99f && cVal[1] <= 3.05f && (isNfsaSlot || cBits[1] == 0x3F800000u))
+                    {
+                        bool supportsCustom = isNfsaSlot;
+                        if (!supportsCustom)
+                        {
                             int slackBase = ((sec.RawOffset + (int)sec.VirtualSize) + 15) & ~15;
                             int slotRaw = slackBase + 32;
-                            bool supportsCustom = false;
                             if (slotRaw >= sec.RawOffset && slotRaw + 16 <= secEnd)
                             {
                                 bool allZero = true;
@@ -1695,59 +1882,60 @@ namespace NovaFSR
                                 }
                                 supportsCustom = allZero;
                             }
-
-                            uint slotRva = sec.VirtualAddress + (uint)(slotRaw - sec.RawOffset);
-                            uint newVirtSize = Math.Max(sec.VirtualSize, (uint)((slotRaw - sec.RawOffset) + 16));
-
-                            valid.Add(new QualityNativeAaSite
-                            {
-                                Available = true,
-                                SupportsCustomRatios = supportsCustom,
-                                AlreadyPatched = false,
-                                ActiveRatio = 1.5f,
-                                PatchRawOffset = patchRaw,
-                                PatchRva = patchRva,
-                                OriginalByte = data[patchRaw],
-                                PatchedByte = unchecked((byte)(sbyte)newDisp1),
-                                QualityDisp32Raw = t1Raw + 4,
-                                QualityInsNextRva = qualityNextRva,
-                                NativeFloatRva = c0Rva,
-                                OriginalFloatRva = c1Rva,
-                                FloatSlotRaw = slotRaw,
-                                FloatSlotRva = slotRva,
-                                TextSectionHeaderOff = sec.HeaderOffset,
-                                TextOriginalVirtualSize = sec.VirtualSize,
-                                TextNewVirtualSize = newVirtSize,
-                                StatusSummary = supportsCustom
-                                    ? string.Format("就绪（支持 1.0x–1.5x 步进 · RVA 0x{0:X}）", t1Rva + 4)
-                                    : string.Format("就绪（仅支持 1.0x · RVA 0x{0:X}）", t1Rva + 4)
-                            });
                         }
-                        else if (c1Val >= 0.99f && c1Val < 1.495f)
+                        int pct = ScaleRatioToPercent(cVal[1]);
+                        valid.Add(new QualityNativeAaSite
                         {
-                            bool isKnownNative = (c1Rva == c0Rva);
-                            bool isNfsrSlot = (c1Raw >= 4 &&
-                                data[c1Raw - 4] == 0x4E && data[c1Raw - 3] == 0x46 &&
-                                data[c1Raw - 2] == 0x53 && data[c1Raw - 1] == 0x52);
-                            if (!isKnownNative && !isNfsrSlot)
-                                continue;
+                            Available = true,
+                            SupportsCustomRatios = supportsCustom,
+                            AlreadyPatched = true,
+                            AllModesPatched = true,
+                            ActiveRatio = cVal[1],
+                            ActivePercent = pct,
+                            PatchRawOffset = patchRaw,
+                            PatchRva = patchRva,
+                            QualityDisp32Raw = dispRaw[1],
+                            QualityInsNextRva = insNextRva[1],
+                            BranchDisp32Raw = dispRaw,
+                            BranchInsNextRva = insNextRva,
+                            BranchOrigFloatRva = cRva,
+                            NativeFloatRva = cRva[0],
+                            OriginalFloatRva = cRva[1],
+                            StatusSummary = string.Format("已生效（全档统一 {0}% · {1:0.00}× · RVA 0x{2:X}）", pct, cVal[1], tRva[1] + 4)
+                        });
+                        continue;
+                    }
 
-                            float rounded = NormalizeQualityScaleRatio(c1Val);
-                            valid.Add(new QualityNativeAaSite
-                            {
-                                Available = true,
-                                SupportsCustomRatios = true,
-                                AlreadyPatched = true,
-                                ActiveRatio = rounded,
-                                PatchRawOffset = patchRaw,
-                                PatchRva = patchRva,
-                                QualityDisp32Raw = t1Raw + 4,
-                                QualityInsNextRva = qualityNextRva,
-                                NativeFloatRva = c0Rva,
-                                OriginalFloatRva = c1Rva,
-                                StatusSummary = string.Format("已生效（质量档 1.5x→{0:0.0}x · RVA 0x{1:X}）", rounded, t1Rva + 4)
-                            });
-                        }
+                    // Legacy v1.5.0–1.5.2 patched: only QUALITY branch redirected to 1.0f or "NFSR" slot
+                    if (cBits[0] == 0x3F800000u && cVal[1] >= 0.99f && cVal[1] < 1.495f)
+                    {
+                        bool isKnownNative = (cRva[1] == cRva[0]);
+                        bool isNfsrSlot = (cRaw[1] >= 4 &&
+                            data[cRaw[1] - 4] == 0x4E && data[cRaw[1] - 3] == 0x46 &&
+                            data[cRaw[1] - 2] == 0x53 && data[cRaw[1] - 1] == 0x52);
+                        if (!isKnownNative && !isNfsrSlot)
+                            continue;
+
+                        int pct = ScaleRatioToPercent(cVal[1]);
+                        valid.Add(new QualityNativeAaSite
+                        {
+                            Available = true,
+                            SupportsCustomRatios = true,
+                            AlreadyPatched = true,
+                            AllModesPatched = false,
+                            ActiveRatio = cVal[1],
+                            ActivePercent = pct,
+                            PatchRawOffset = patchRaw,
+                            PatchRva = patchRva,
+                            QualityDisp32Raw = dispRaw[1],
+                            QualityInsNextRva = insNextRva[1],
+                            BranchDisp32Raw = dispRaw,
+                            BranchInsNextRva = insNextRva,
+                            BranchOrigFloatRva = cRva,
+                            NativeFloatRva = cRva[0],
+                            OriginalFloatRva = cRva[1],
+                            StatusSummary = string.Format("已生效（旧版质量档 {0}% · {1:0.00}× · RVA 0x{2:X}）", pct, cVal[1], tRva[1] + 4)
+                        });
                     }
                 }
             }
@@ -3627,7 +3815,7 @@ namespace NovaFSR
 
         // ==================== Core In-Memory Patch Builder (Shared by ApplyPatch & Offline Verification) ====================
         private static byte[] BuildPatchedDriverBytes(byte[] origData, PatchScanResult scan, bool applyCrashFix, bool applyLiteModel,
-            bool applyCybomanExact, string cybomanArch, float targetQualityRatio, out int cyboInPlace, out int cyboMoved, out int cyboRefs, out string error)
+            bool applyCybomanExact, string cybomanArch, bool applyAllModesScale, int targetScalePercent, out int cyboInPlace, out int cyboMoved, out int cyboRefs, out string error)
         {
             cyboInPlace = 0; cyboMoved = 0; cyboRefs = 0; error = "";
             if (origData == null || scan == null || scan.OriginalBytes == null || scan.PatchedBytes == null)
@@ -3670,46 +3858,53 @@ namespace NovaFSR
                 }
             }
 
-            // P6 (Quality 1.5x -> custom 1.0x..1.4x via movss RIP-relative redirection)
-            if (targetQualityRatio < 1.495f)
+            // P6 (All-modes unified 33%..100% override via movss RIP-relative redirection on all 5 branches)
+            if (applyAllModesScale)
             {
                 var naa = scan.QualityNativeAa;
+                int clampedPct = ClampScalePercent(targetScalePercent);
+                float targetRatio = PercentToScaleRatio(clampedPct);
                 if (naa == null || !naa.Available || naa.AlreadyPatched ||
-                    naa.QualityDisp32Raw <= 0 || naa.QualityDisp32Raw + 4 > buf.Length)
+                    naa.BranchDisp32Raw == null || naa.BranchDisp32Raw.Length != 5 ||
+                    naa.BranchInsNextRva == null || naa.BranchInsNextRva.Length != 5 ||
+                    naa.BranchOrigFloatRva == null || naa.BranchOrigFloatRva.Length != 5)
                 {
-                    error = "质量档自定义倍率目标校验失败。";
+                    error = "全档位渲染比例目标校验失败。";
                     return null;
                 }
 
-                int expectedOrigDisp = (int)((long)naa.OriginalFloatRva - (long)naa.QualityInsNextRva);
-                int currentDisp = BitConverter.ToInt32(buf, naa.QualityDisp32Raw);
-                if (currentDisp != expectedOrigDisp)
+                for (int bi = 0; bi < 5; bi++)
                 {
-                    error = "质量档 movss 位移校验失败，已中止写入。";
-                    return null;
-                }
-
-                if (Math.Abs(targetQualityRatio - 1.0f) < 0.005f)
-                {
-                    int nativeDisp = (int)((long)naa.NativeFloatRva - (long)naa.QualityInsNextRva);
-                    Buffer.BlockCopy(BitConverter.GetBytes(nativeDisp), 0, buf, naa.QualityDisp32Raw, 4);
-                }
-                else
-                {
-                    if (!naa.SupportsCustomRatios || naa.FloatSlotRaw <= 0 || naa.FloatSlotRaw + 8 > buf.Length)
+                    int rawOff = naa.BranchDisp32Raw[bi];
+                    if (rawOff <= 0 || rawOff + 4 > buf.Length)
                     {
-                        error = "当前驱动缺少自定义倍率常量槽位（.text slack 空间不足）。";
+                        error = "全档位渲染比例分支偏移越界。";
                         return null;
                     }
-                    // Write "NFSR" magic + IEEE-754 float32 ratio into reserved .text slack [32..39]
+                    int expectedOrigDisp = (int)((long)naa.BranchOrigFloatRva[bi] - (long)naa.BranchInsNextRva[bi]);
+                    int currentDisp = BitConverter.ToInt32(buf, rawOff);
+                    if (currentDisp != expectedOrigDisp)
+                    {
+                        error = string.Format("全档位渲染比例分支 {0} movss 位移校验失败，已中止写入。", bi);
+                        return null;
+                    }
+                }
+
+                if (naa.SupportsCustomRatios && naa.FloatSlotRaw > 0 && naa.FloatSlotRaw + 8 <= buf.Length)
+                {
+                    // Write "NFSA" magic + IEEE-754 float32 ratio into reserved .text slack [32..39]
                     buf[naa.FloatSlotRaw] = 0x4E;     // 'N'
                     buf[naa.FloatSlotRaw + 1] = 0x46; // 'F'
                     buf[naa.FloatSlotRaw + 2] = 0x53; // 'S'
-                    buf[naa.FloatSlotRaw + 3] = 0x52; // 'R'
-                    Buffer.BlockCopy(BitConverter.GetBytes(targetQualityRatio), 0, buf, naa.FloatSlotRaw + 4, 4);
+                    buf[naa.FloatSlotRaw + 3] = 0x41; // 'A'
+                    Buffer.BlockCopy(BitConverter.GetBytes(targetRatio), 0, buf, naa.FloatSlotRaw + 4, 4);
 
-                    int slotDisp = (int)((long)(naa.FloatSlotRva + 4) - (long)naa.QualityInsNextRva);
-                    Buffer.BlockCopy(BitConverter.GetBytes(slotDisp), 0, buf, naa.QualityDisp32Raw, 4);
+                    uint slotFloatRva = naa.FloatSlotRva + 4;
+                    for (int bi = 0; bi < 5; bi++)
+                    {
+                        int slotDisp = (int)((long)slotFloatRva - (long)naa.BranchInsNextRva[bi]);
+                        Buffer.BlockCopy(BitConverter.GetBytes(slotDisp), 0, buf, naa.BranchDisp32Raw[bi], 4);
+                    }
 
                     uint curVsz = BitConverter.ToUInt32(buf, naa.TextSectionHeaderOff + 8);
                     uint mergedVsz = Math.Max(curVsz, naa.TextNewVirtualSize);
@@ -3717,6 +3912,19 @@ namespace NovaFSR
                     {
                         Buffer.BlockCopy(BitConverter.GetBytes(mergedVsz), 0, buf, naa.TextSectionHeaderOff + 8, 4);
                     }
+                }
+                else if (clampedPct >= 100)
+                {
+                    for (int bi = 0; bi < 5; bi++)
+                    {
+                        int nativeDisp = (int)((long)naa.NativeFloatRva - (long)naa.BranchInsNextRva[bi]);
+                        Buffer.BlockCopy(BitConverter.GetBytes(nativeDisp), 0, buf, naa.BranchDisp32Raw[bi], 4);
+                    }
+                }
+                else
+                {
+                    error = "当前驱动缺少自定义渲染比例常量槽位（.text slack 空间不足）。";
+                    return null;
                 }
             }
 
@@ -3745,35 +3953,35 @@ namespace NovaFSR
             return buf;
         }
 
-        /// <summary>Offline regression helper: applies P2+(P3)+(P4 or P5)+(P6 custom ratio) to a standalone temporary DLL copy without touching DriverStore.</summary>
-        public static OperationResult ApplyPatchToStandaloneCopy(string filePath, string cybomanArch, bool enableDeltaForceCrashFix, Fsr4ModelMode modelMode, bool enableQualityNativeAa = false, float qualityScaleRatio = 1.5f)
+        /// <summary>Offline regression helper: applies P2+(P3)+(P4 or P5)+(P6 all-modes scale percent) to a standalone temporary DLL copy without touching DriverStore.</summary>
+        public static OperationResult ApplyPatchToStandaloneCopy(string filePath, string cybomanArch, bool enableDeltaForceCrashFix, Fsr4ModelMode modelMode, bool enableQualityNativeAa = false, float qualityScaleRatio = 1.5f, int scalePercent = 0)
         {
             var scan = ScanAmdxcffx(filePath, cybomanArch, null);
             if (scan.State != PatchScanState.OriginalPatchable)
                 return OperationResult.Fail("无法修补测试副本：" + scan.Message);
 
-            float effectiveRatio = (qualityScaleRatio < 1.495f)
-                ? NormalizeQualityScaleRatio(qualityScaleRatio)
-                : (enableQualityNativeAa ? 1.0f : 1.5f);
+            int effectivePercent = (scalePercent >= MinScalePercent && scalePercent <= MaxScalePercent)
+                ? ClampScalePercent(scalePercent)
+                : (enableQualityNativeAa ? 100 : ScaleRatioToPercent(qualityScaleRatio));
+            float effectiveRatio = PercentToScaleRatio(effectivePercent);
 
             bool applyCrashFix = enableDeltaForceCrashFix && scan.CrashFix != null && scan.CrashFix.Available && !scan.CrashFix.AlreadyPatched;
             bool applyLiteModel = modelMode == Fsr4ModelMode.Lite && scan.LiteModel != null && scan.LiteModel.Available && !scan.LiteModel.AlreadyPatched;
             bool applyCybomanExact = modelMode == Fsr4ModelMode.CybomanExact && scan.CybomanExact != null && scan.CybomanExact.Available && !scan.CybomanExact.AlreadyPatched;
-            bool wantsCustomRatio = effectiveRatio < 1.495f;
-            bool applyCustomRatio = wantsCustomRatio && scan.QualityNativeAa != null && scan.QualityNativeAa.Available && !scan.QualityNativeAa.AlreadyPatched;
+            bool applyAllModesScale = scan.QualityNativeAa != null && scan.QualityNativeAa.Available && !scan.QualityNativeAa.AlreadyPatched;
 
             if (modelMode == Fsr4ModelMode.CybomanExact && !applyCybomanExact)
                 return OperationResult.Fail("Cyboman Exact 不可用：" + (scan.CybomanExact != null ? scan.CybomanExact.StatusSummary : "null"));
-            if (wantsCustomRatio && !applyCustomRatio)
-                return OperationResult.Fail("质量档自定义倍率不可用：" + (scan.QualityNativeAa != null ? scan.QualityNativeAa.StatusSummary : "null"));
-            if (applyCustomRatio && effectiveRatio > 1.01f && !scan.QualityNativeAa.SupportsCustomRatios)
-                return OperationResult.Fail("当前驱动不支持 1.1x–1.4x 自定义倍率槽位");
+            if (!applyAllModesScale)
+                return OperationResult.Fail("全档位渲染比例不可用：" + (scan.QualityNativeAa != null ? scan.QualityNativeAa.StatusSummary : "null"));
+            if (effectivePercent < 100 && !scan.QualityNativeAa.SupportsCustomRatios)
+                return OperationResult.Fail("当前驱动不支持 33%–99% 自定义渲染比例槽位");
 
             byte[] origData = File.ReadAllBytes(filePath);
             int inPlace, moved, refs;
             string err;
             byte[] patched = BuildPatchedDriverBytes(origData, scan, applyCrashFix, applyLiteModel, applyCybomanExact, cybomanArch,
-                applyCustomRatio ? effectiveRatio : 1.5f, out inPlace, out moved, out refs, out err);
+                applyAllModesScale, effectivePercent, out inPlace, out moved, out refs, out err);
             if (patched == null) return OperationResult.Fail(err);
 
             string tmpSha;
@@ -3802,15 +4010,105 @@ namespace NovaFSR
             bool cfOk = !applyCrashFix || (post.CrashFix != null && post.CrashFix.AlreadyPatched);
             bool liteOk = !applyLiteModel || (post.LiteModel != null && post.LiteModel.AlreadyPatched);
             bool cyboOk = !applyCybomanExact || (post.CybomanExact != null && post.CybomanExact.AlreadyPatched);
-            bool naaOk = !applyCustomRatio || (post.QualityNativeAa != null && post.QualityNativeAa.AlreadyPatched && Math.Abs(post.QualityNativeAa.ActiveRatio - effectiveRatio) < 0.02f);
+            bool naaOk = !applyAllModesScale || (post.QualityNativeAa != null && post.QualityNativeAa.AlreadyPatched && post.QualityNativeAa.AllModesPatched && post.QualityNativeAa.ActivePercent == effectivePercent);
             if (post.State != PatchScanState.Patched || !cfOk || !liteOk || !cyboOk || !naaOk)
                 return OperationResult.Fail("写入后重扫校验失败");
-            return OperationResult.Ok(string.Format("OK: mode={0}, cf={1}, lite={2}, cybo={3}, ratio={4:0.0}x (inPlace={5}, moved={6}, refs={7})",
-                modelMode, applyCrashFix, applyLiteModel, applyCybomanExact, effectiveRatio, inPlace, moved, refs));
+            return OperationResult.Ok(string.Format("OK: mode={0}, cf={1}, lite={2}, cybo={3}, allModes={4}, pct={5}%, ratio={6:0.00}x (inPlace={7}, moved={8}, refs={9})",
+                modelMode, applyCrashFix, applyLiteModel, applyCybomanExact, post.QualityNativeAa.AllModesPatched, effectivePercent, effectiveRatio, inPlace, moved, refs));
         }
 
-        // ==================== Apply Temporary Patch (P2 PublicKey + P3 DeltaForce Fix + P4 Lite / P5 Cyboman Exact + P6 Custom Ratio) ====================
-        public static OperationResult ApplyPatch(AmdGpuInfo gpu, bool enableBootSelfHeal, bool enableDeltaForceCrashFix = true, bool enableFsr4LiteModel = false, Fsr4ModelMode? modelModeOverride = null, bool enableQualityNativeAa = false, float qualityScaleRatio = 1.5f)
+        public static bool ReconcileDriverUpdateState(List<AmdGpuInfo> activeGpus, out string notice)
+        {
+            notice = "";
+            var state = LoadState();
+            if (state == null || !state.PendingRecovery)
+                return false;
+            if (activeGpus == null || activeGpus.Count == 0)
+                return false;
+            if (HasAnyPatchedOrCorruptedGpu(activeGpus))
+                return false;
+
+            AmdGpuInfo matched = null;
+            if (!string.IsNullOrEmpty(state.PnpDeviceId))
+            {
+                for (int i = 0; i < activeGpus.Count; i++)
+                {
+                    if (string.Equals(activeGpus[i].PnpDeviceId, state.PnpDeviceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = activeGpus[i];
+                        break;
+                    }
+                }
+                if (matched == null)
+                    return false;
+            }
+            else
+            {
+                matched = activeGpus[0];
+            }
+            if (matched == null || string.IsNullOrWhiteSpace(matched.AmdxcffxPath))
+                return false;
+
+            bool pathChanged = !string.IsNullOrWhiteSpace(state.TargetPath) &&
+                !string.Equals(Path.GetFullPath(matched.AmdxcffxPath), Path.GetFullPath(state.TargetPath), StringComparison.OrdinalIgnoreCase);
+            bool reinstalledClean = !pathChanged &&
+                matched.Signature != null && matched.Signature.IsValid &&
+                !HasAnyPatchResidual(matched.Scan) &&
+                (string.IsNullOrEmpty(state.PatchedSha256) || !string.Equals(matched.Sha256, state.PatchedSha256, StringComparison.OrdinalIgnoreCase));
+
+            if (!pathChanged && !reinstalledClean)
+                return false;
+
+            state.PendingRecovery = false;
+            state.BootTaskArmed = false;
+            state.PatchedSha256 = "";
+            state.LastAutoRecoveredUtc = "";
+            SaveState(state);
+            DisarmBootRecoveryTask();
+
+            notice = string.Format("检测到 AMD 驱动已升级或重装（{0}），已自动切换至官方原版状态。", matched.ShownDriverVersion);
+            AppendLog("guard.log", string.Format("Reconciled driver update/reinstall: version={0}, pathChanged={1}, reinstalledClean={2}",
+                matched.ShownDriverVersion, pathChanged, reinstalledClean));
+            return true;
+        }
+
+        public static OperationResult SyncBootRecoveryTaskForCurrentState(bool enableBootSelfHeal)
+        {
+            var state = LoadState();
+            if (!enableBootSelfHeal)
+            {
+                DisarmBootRecoveryTask();
+                if (state != null)
+                {
+                    state.BootTaskArmed = false;
+                    SaveState(state);
+                }
+                return OperationResult.Ok("已关闭开机自动还原，重启/关机后补丁将持续生效，直到手动恢复或更新驱动。");
+            }
+
+            bool isPatched = (state != null && state.PendingRecovery);
+            if (!isPatched)
+            {
+                var gpus = DiscoverAmdGpus(includeIntegrated: false);
+                isPatched = HasAnyPatchedOrCorruptedGpu(gpus);
+            }
+            if (!isPatched)
+                return OperationResult.Ok("已开启开机自动还原（将在下次启用补丁时自动注册）。");
+
+            string err;
+            if (!ArmBootRecoveryTask(out err))
+                return OperationResult.Fail(err, null, true);
+
+            if (state != null)
+            {
+                state.BootTaskArmed = true;
+                SaveState(state);
+            }
+            return OperationResult.Ok("已注册开机自动还原任务：下次重启电脑将自动恢复官方原版驱动。");
+        }
+
+        // ==================== Apply / Hot Re-patch (P2 PublicKey + P3 DeltaForce Fix + P4 Lite / P5 Cyboman Exact + P6 All-Modes Scale) ====================
+        public static OperationResult ApplyPatch(AmdGpuInfo gpu, bool enableBootSelfHeal, bool enableDeltaForceCrashFix = true, bool enableFsr4LiteModel = false, Fsr4ModelMode? modelModeOverride = null, bool enableQualityNativeAa = false, float qualityScaleRatio = 1.5f, int scalePercent = 0)
         {
             if (gpu == null || string.IsNullOrWhiteSpace(gpu.AmdxcffxPath) || !File.Exists(gpu.AmdxcffxPath))
                 return OperationResult.Fail("未找到有效的 amdxcffx64.dll 文件。");
@@ -3825,6 +4123,11 @@ namespace NovaFSR
                 ? modelModeOverride.Value
                 : (enableFsr4LiteModel ? Fsr4ModelMode.Lite : Fsr4ModelMode.Default);
 
+            int effectivePercent = (scalePercent >= MinScalePercent && scalePercent <= MaxScalePercent)
+                ? ClampScalePercent(scalePercent)
+                : (enableQualityNativeAa ? 100 : ScaleRatioToPercent(qualityScaleRatio));
+            float effectiveRatio = PercentToScaleRatio(effectivePercent);
+
             string targetPath = Path.GetFullPath(gpu.AmdxcffxPath);
 
             // 1. Check locking processes via Restart Manager
@@ -3838,124 +4141,191 @@ namespace NovaFSR
             string archLabel, skipReason;
             string targetArch = DetectCybomanTargetArch(gpu, out archLabel, out skipReason);
             var scan = ScanAmdxcffx(targetPath, targetArch, skipReason);
-            if (scan.State == PatchScanState.Patched)
-            {
-                var existingState = LoadState();
-                if (existingState != null && !string.IsNullOrWhiteSpace(existingState.TargetPath) &&
-                    File.Exists(ResolveBackupPath(existingState.BackupRelPath)))
-                {
-                    return OperationResult.Ok("检测到该驱动文件当前已处于补丁状态，且本地原版备份完好，无需重复写入。");
-                }
-                string discoveredBackup = FindMatchingSignedOriginalBackup(targetPath);
-                if (!string.IsNullOrEmpty(discoveredBackup))
-                {
-                    return OperationResult.Ok("检测到该驱动文件当前已处于补丁状态，已关联到本地原版备份，游玩结束后可直接点击恢复。");
-                }
-                return OperationResult.Fail("检测到驱动文件当前已处于补丁状态，但未找到本工具的原版备份文件。请先找回原备份目录，或覆盖安装官方 AMD 驱动后再启用。");
-            }
+            bool isHotRepatch = (scan.State == PatchScanState.Patched);
+
             if (scan.State == PatchScanState.Corrupted)
                 return OperationResult.Fail("检测到当前 amdxcffx64.dll 文件不完整或已损坏，已阻止写入补丁与覆盖备份。\n\n请先点击「一键修复损坏驱动」或覆盖安装官方 AMD 驱动。\n详情：" + scan.Message);
-            if (scan.State != PatchScanState.OriginalPatchable)
+            if (!isHotRepatch && scan.State != PatchScanState.OriginalPatchable)
                 return OperationResult.Fail("无法应用补丁：" + scan.Message);
-            if (HasAnyPatchResidual(scan))
+            if (!isHotRepatch && HasAnyPatchResidual(scan))
                 return OperationResult.Fail("检测到当前 amdxcffx64.dll 含有局部补丁残留（如 .fsr4 节区或子补丁），为防止污染原版备份已阻止写入，请先恢复或覆盖安装官方原版驱动。");
 
-            // 3. Anti-pollution gate: refuse missing FileVersion or unsigned DLL when a signed original backup exists
-            string rawFileVer = "";
-            try { rawFileVer = FileVersionInfo.GetVersionInfo(targetPath).FileVersion ?? ""; } catch { }
-            if (IsMissingVersionString(rawFileVer))
+            string backupFullPath = "";
+            string backupRelPath = "";
+            string origSha = "";
+            string fileVer = "";
+            string origSddl = "";
+            PatchScanResult sourceScan = scan;
+            byte[] origBytes;
+
+            if (isHotRepatch)
             {
-                return OperationResult.Fail("检测到当前 amdxcffx64.dll 缺少版本信息（疑似截断或已损坏），已阻止将其存为原版备份与写入补丁。请先点击「一键修复损坏驱动」或重装官方 AMD 驱动。");
-            }
-            var origSig = NativeWin32.VerifyFileSignature(targetPath);
-            if (!origSig.IsValid)
-            {
-                string existingSignedBackup = FindMatchingSignedOriginalBackup(targetPath);
-                if (!string.IsNullOrEmpty(existingSignedBackup))
+                // Locate and verify clean WHQL-signed original backup as immutable source for hot re-patching
+                var existingState = LoadState();
+                bool existingStateMatchesTarget = existingState != null &&
+                    !string.IsNullOrWhiteSpace(existingState.TargetPath) &&
+                    string.Equals(Path.GetFullPath(existingState.TargetPath), targetPath, StringComparison.OrdinalIgnoreCase);
+
+                string candidate = "";
+                if (existingStateMatchesTarget)
                 {
-                    return OperationResult.Fail("检测到当前 amdxcffx64.dll 数字签名无效，且本机已保留匹配的官方 WHQL 签名原版备份。为避免坏文件污染备份，已阻止写入补丁，请先恢复/修复至官方原版后再启用。");
+                    string bp = ResolveBackupPath(existingState.BackupRelPath);
+                    string bErr;
+                    if (!string.IsNullOrEmpty(bp) && File.Exists(bp) &&
+                        ValidatePe64FileIntegrity(bp, out bErr) &&
+                        NativeWin32.VerifyFileSignature(bp).IsValid &&
+                        (string.IsNullOrEmpty(existingState.OriginalSha256) ||
+                         string.Equals(ComputeSha256(bp), existingState.OriginalSha256, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        candidate = bp;
+                    }
                 }
-            }
+                if (string.IsNullOrEmpty(candidate))
+                    candidate = FindMatchingSignedOriginalBackup(targetPath);
 
-            string origSha = ComputeSha256(targetPath);
-            string fileVer = rawFileVer.Trim();
-            string safeVer = Regex.Replace(fileVer, @"[^0-9A-Za-z._-]", "_");
-            string backupFileName = string.Format("amdxcffx64.{0}.{1}.orig.dll", safeVer, origSha.Substring(0, 16));
-            string backupRelPath = Path.Combine("backups", backupFileName);
-            string backupFullPath = Path.Combine(BackupDir, backupFileName);
+                if (string.IsNullOrEmpty(candidate) || !File.Exists(candidate))
+                {
+                    return OperationResult.Fail("当前驱动处于补丁态，但未找到经过 WHQL 签名校验的原版备份文件，无法直接切换配置。请先找回原版备份目录或覆盖安装官方 AMD 驱动。");
+                }
 
-            // 4. Create & verify backup atomically before touching DriverStore (primary in %ProgramData%\NovaFSR\backups, mirrored to exe-local backups)
-            Directory.CreateDirectory(BackupDir);
-            if (!File.Exists(backupFullPath))
-            {
-                try { WriteBackupAtomically(targetPath, backupFullPath, origSha); }
-                catch (Exception ex) { return OperationResult.Fail("创建原版驱动备份失败：" + ex.Message); }
+                string bIntegrityErr;
+                if (!ValidatePe64FileIntegrity(candidate, out bIntegrityErr) || !NativeWin32.VerifyFileSignature(candidate).IsValid)
+                {
+                    return OperationResult.Fail("所匹配的原版备份完整性或签名校验未通过，已阻止热切换：" + bIntegrityErr);
+                }
+
+                var origScan = ScanAmdxcffx(candidate, targetArch, skipReason);
+                if (origScan.State != PatchScanState.OriginalPatchable || HasAnyPatchResidual(origScan))
+                {
+                    return OperationResult.Fail("所匹配的原版备份文件并非干净原版（状态：" + origScan.State + "），已阻止热切换。");
+                }
+
+                backupFullPath = Path.GetFullPath(candidate);
+                if (string.Equals(Path.GetDirectoryName(backupFullPath), Path.GetFullPath(BackupDir), StringComparison.OrdinalIgnoreCase))
+                    backupRelPath = Path.Combine("backups", Path.GetFileName(backupFullPath));
+                else
+                    backupRelPath = backupFullPath;
+
+                origBytes = File.ReadAllBytes(backupFullPath);
+                origSha = ComputeSha256(backupFullPath);
+                try { fileVer = (FileVersionInfo.GetVersionInfo(backupFullPath).FileVersion ?? "").Trim(); } catch { }
+                if (IsMissingVersionString(fileVer) && existingStateMatchesTarget && !string.IsNullOrWhiteSpace(existingState.FileVersion))
+                    fileVer = existingState.FileVersion;
+
+                if (existingStateMatchesTarget && !string.IsNullOrWhiteSpace(existingState.OriginalSddl))
+                {
+                    origSddl = existingState.OriginalSddl;
+                }
+                else
+                {
+                    try { origSddl = NativeWin32.CaptureFileSddl(targetPath); }
+                    catch (Exception ex) { return OperationResult.Fail("读取文件安全权限 (SDDL) 失败：" + ex.Message); }
+                }
+
+                sourceScan = origScan;
             }
             else
             {
-                string bIntegrityErr;
-                if (!ValidatePe64FileIntegrity(backupFullPath, out bIntegrityErr))
+                // 3. Anti-pollution gate: refuse missing FileVersion or unsigned DLL when a signed original backup exists
+                string rawFileVer = "";
+                try { rawFileVer = FileVersionInfo.GetVersionInfo(targetPath).FileVersion ?? ""; } catch { }
+                if (IsMissingVersionString(rawFileVer))
+                {
+                    return OperationResult.Fail("检测到当前 amdxcffx64.dll 缺少版本信息（疑似截断或已损坏），已阻止将其存为原版备份与写入补丁。请先点击「一键修复损坏驱动」或重装官方 AMD 驱动。");
+                }
+                var origSig = NativeWin32.VerifyFileSignature(targetPath);
+                if (!origSig.IsValid)
+                {
+                    string existingSignedBackup = FindMatchingSignedOriginalBackup(targetPath);
+                    if (!string.IsNullOrEmpty(existingSignedBackup))
+                    {
+                        return OperationResult.Fail("检测到当前 amdxcffx64.dll 数字签名无效，且本机已保留匹配的官方 WHQL 签名原版备份。为避免坏文件污染备份，已阻止写入补丁，请先恢复/修复至官方原版后再启用。");
+                    }
+                }
+
+                origSha = ComputeSha256(targetPath);
+                fileVer = rawFileVer.Trim();
+                string safeVer = Regex.Replace(fileVer, @"[^0-9A-Za-z._-]", "_");
+                string backupFileName = string.Format("amdxcffx64.{0}.{1}.orig.dll", safeVer, origSha.Substring(0, 16));
+                backupRelPath = Path.Combine("backups", backupFileName);
+                backupFullPath = Path.Combine(BackupDir, backupFileName);
+
+                // 4. Create & verify backup atomically before touching DriverStore (primary in %ProgramData%\NovaFSR\backups, mirrored to exe-local backups)
+                Directory.CreateDirectory(BackupDir);
+                if (!File.Exists(backupFullPath))
                 {
                     try { WriteBackupAtomically(targetPath, backupFullPath, origSha); }
-                    catch (Exception ex) { return OperationResult.Fail("已有备份损坏且重新备份失败：" + ex.Message); }
+                    catch (Exception ex) { return OperationResult.Fail("创建原版驱动备份失败：" + ex.Message); }
                 }
-            }
-            string backupSha = ComputeSha256(backupFullPath);
-            if (!string.Equals(backupSha, origSha, StringComparison.OrdinalIgnoreCase))
-            {
-                return OperationResult.Fail("已有备份文件的 SHA256 与当前原版驱动不一致，已停止写入以防数据损坏。");
-            }
-
-            try
-            {
-                string legacyBackupFull = Path.Combine(LegacyBackupDir, backupFileName);
-                if (!string.Equals(Path.GetFullPath(legacyBackupFull), Path.GetFullPath(backupFullPath), StringComparison.OrdinalIgnoreCase))
+                else
                 {
-                    Directory.CreateDirectory(LegacyBackupDir);
-                    if (!File.Exists(legacyBackupFull))
-                        WriteBackupAtomically(backupFullPath, legacyBackupFull, origSha);
+                    string bIntegrityErr;
+                    if (!ValidatePe64FileIntegrity(backupFullPath, out bIntegrityErr))
+                    {
+                        try { WriteBackupAtomically(targetPath, backupFullPath, origSha); }
+                        catch (Exception ex) { return OperationResult.Fail("已有备份损坏且重新备份失败：" + ex.Message); }
+                    }
                 }
-            }
-            catch { }
+                string backupSha = ComputeSha256(backupFullPath);
+                if (!string.Equals(backupSha, origSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    return OperationResult.Fail("已有备份文件的 SHA256 与当前原版驱动不一致，已停止写入以防数据损坏。");
+                }
 
-            // 5. Capture exact original SDDL (Owner=TrustedInstaller/SYSTEM + original DACL)
-            string origSddl;
-            try
-            {
-                origSddl = NativeWin32.CaptureFileSddl(targetPath);
-            }
-            catch (Exception ex)
-            {
-                return OperationResult.Fail("备份原文件安全权限 (SDDL) 失败：" + ex.Message);
+                try
+                {
+                    string legacyBackupFull = Path.Combine(LegacyBackupDir, backupFileName);
+                    if (!string.Equals(Path.GetFullPath(legacyBackupFull), Path.GetFullPath(backupFullPath), StringComparison.OrdinalIgnoreCase))
+                    {
+                        Directory.CreateDirectory(LegacyBackupDir);
+                        if (!File.Exists(legacyBackupFull))
+                            WriteBackupAtomically(backupFullPath, legacyBackupFull, origSha);
+                    }
+                }
+                catch { }
+
+                // 5. Capture exact original SDDL (Owner=TrustedInstaller/SYSTEM + original DACL)
+                try
+                {
+                    origSddl = NativeWin32.CaptureFileSddl(targetPath);
+                }
+                catch (Exception ex)
+                {
+                    return OperationResult.Fail("备份原文件安全权限 (SDDL) 失败：" + ex.Message);
+                }
+
+                origBytes = File.ReadAllBytes(targetPath);
             }
 
             // 6. Prepare patched image in memory BEFORE mutating DriverStore (atomic safety)
-            float effectiveRatio = (qualityScaleRatio < 1.495f)
-                ? NormalizeQualityScaleRatio(qualityScaleRatio)
-                : (enableQualityNativeAa ? 1.0f : 1.5f);
-            bool wantsCustomRatio = effectiveRatio < 1.495f;
-            bool applyCrashFix = enableDeltaForceCrashFix && scan.CrashFix != null && scan.CrashFix.Available && !scan.CrashFix.AlreadyPatched;
-            bool applyLiteModel = effectiveMode == Fsr4ModelMode.Lite && scan.LiteModel != null && scan.LiteModel.Available && !scan.LiteModel.AlreadyPatched;
-            bool applyCybomanExact = effectiveMode == Fsr4ModelMode.CybomanExact && scan.CybomanExact != null && scan.CybomanExact.Available && !scan.CybomanExact.AlreadyPatched;
-            bool applyCustomRatio = wantsCustomRatio && scan.QualityNativeAa != null && scan.QualityNativeAa.Available && !scan.QualityNativeAa.AlreadyPatched;
-            if (applyCustomRatio && effectiveRatio > 1.01f && !scan.QualityNativeAa.SupportsCustomRatios)
+            bool applyCrashFix = enableDeltaForceCrashFix && sourceScan.CrashFix != null && sourceScan.CrashFix.Available && !sourceScan.CrashFix.AlreadyPatched;
+            bool applyLiteModel = effectiveMode == Fsr4ModelMode.Lite && sourceScan.LiteModel != null && sourceScan.LiteModel.Available && !sourceScan.LiteModel.AlreadyPatched;
+            bool applyCybomanExact = effectiveMode == Fsr4ModelMode.CybomanExact && sourceScan.CybomanExact != null && sourceScan.CybomanExact.Available && !sourceScan.CybomanExact.AlreadyPatched;
+            bool applyAllModesScale = sourceScan.QualityNativeAa != null && sourceScan.QualityNativeAa.Available && !sourceScan.QualityNativeAa.AlreadyPatched;
+            if (applyAllModesScale && effectivePercent < 100 && !sourceScan.QualityNativeAa.SupportsCustomRatios)
             {
-                applyCustomRatio = false;
+                return OperationResult.Fail("当前驱动缺少自定义渲染比例槽位（仅支持 100% 渲染比例），请将旋钮调至 100% 后重试。");
             }
 
-            byte[] origBytes = File.ReadAllBytes(targetPath);
             int cyboInPlace, cyboMoved, cyboRefs;
             string buildErr;
-            byte[] patchedBytes = BuildPatchedDriverBytes(origBytes, scan, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch,
-                applyCustomRatio ? effectiveRatio : 1.5f, out cyboInPlace, out cyboMoved, out cyboRefs, out buildErr);
+            byte[] patchedBytes = BuildPatchedDriverBytes(origBytes, sourceScan, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch,
+                applyAllModesScale, effectivePercent, out cyboInPlace, out cyboMoved, out cyboRefs, out buildErr);
             if (patchedBytes == null)
                 return OperationResult.Fail(buildErr);
 
-            string ruleSummary = scan.RuleName;
+            string ruleSummary = sourceScan.RuleName;
             if (applyCrashFix) ruleSummary += " + 三角洲防闪退(P3)";
             if (applyLiteModel) ruleSummary += " + FSR 4.1.2 Lite(P4)";
             if (applyCybomanExact) ruleSummary += " + Cyboman Exact(P5:" + targetArch + ")";
-            if (applyCustomRatio) ruleSummary += string.Format(" + 质量档{0:0.0}x(P6)", effectiveRatio);
+            if (applyAllModesScale) ruleSummary += string.Format(" + 全档{0}%(P6)", effectivePercent);
+            var prevState = LoadState();
+            bool prevStateMatchesTarget = prevState != null &&
+                !string.IsNullOrWhiteSpace(prevState.TargetPath) &&
+                string.Equals(Path.GetFullPath(prevState.TargetPath), targetPath, StringComparison.OrdinalIgnoreCase);
+            bool wasBootTaskArmed = IsBootRecoveryTaskArmed();
+            bool armedInThisAttempt = false;
+
             var state = new GuardState
             {
                 PendingRecovery = true,
@@ -3964,23 +4334,45 @@ namespace NovaFSR
                 DriverVersion = gpu.DriverVersion,
                 FileVersion = fileVer,
                 OriginalSha256 = origSha,
-                PatchedSha256 = "",
+                PatchedSha256 = (prevStateMatchesTarget && isHotRepatch) ? prevState.PatchedSha256 : "",
                 OriginalSddl = origSddl,
                 BackupRelPath = backupRelPath,
-                PatchOffset = scan.PatchOffset,
+                PatchOffset = sourceScan.PatchOffset,
                 RuleName = ruleSummary,
                 PatchedAtUtc = DateTime.UtcNow.ToString("o"),
-                BootTaskArmed = false
+                BootTaskArmed = false,
+                LastAutoRecoveredUtc = ""
             };
 
-            if (enableBootSelfHeal)
+            if (isHotRepatch)
             {
-                string taskErr;
-                if (!ArmBootRecoveryTask(out taskErr))
-                    return OperationResult.Fail(taskErr, null, true);
-                state.BootTaskArmed = true;
+                // For hot re-patch, never mutate state.json or disarm existing boot task before atomic replace succeeds
+                if (enableBootSelfHeal && !wasBootTaskArmed)
+                {
+                    string taskErr;
+                    if (!ArmBootRecoveryTask(out taskErr))
+                        return OperationResult.Fail(taskErr, null, true);
+                    armedInThisAttempt = true;
+                }
+                state.BootTaskArmed = enableBootSelfHeal;
             }
-            SaveState(state);
+            else
+            {
+                if (enableBootSelfHeal)
+                {
+                    string taskErr;
+                    if (!ArmBootRecoveryTask(out taskErr))
+                        return OperationResult.Fail(taskErr, null, true);
+                    armedInThisAttempt = true;
+                    state.BootTaskArmed = true;
+                }
+                else
+                {
+                    DisarmBootRecoveryTask();
+                    state.BootTaskArmed = false;
+                }
+                SaveState(state);
+            }
 
             // 7. Write patched buffer atomically to sibling temp file, validate BEFORE atomic replace, then recompute & verify
             string newSha = "";
@@ -4007,7 +4399,7 @@ namespace NovaFSR
                         bool tmpCrashOk = !applyCrashFix || (tmpScan.CrashFix != null && tmpScan.CrashFix.AlreadyPatched);
                         bool tmpLiteOk = !applyLiteModel || (tmpScan.LiteModel != null && tmpScan.LiteModel.AlreadyPatched);
                         bool tmpCyboOk = !applyCybomanExact || (tmpScan.CybomanExact != null && tmpScan.CybomanExact.AlreadyPatched);
-                        bool tmpNaaOk = !applyCustomRatio || (tmpScan.QualityNativeAa != null && tmpScan.QualityNativeAa.AlreadyPatched && Math.Abs(tmpScan.QualityNativeAa.ActiveRatio - effectiveRatio) < 0.02f);
+                        bool tmpNaaOk = !applyAllModesScale || (tmpScan.QualityNativeAa != null && tmpScan.QualityNativeAa.AlreadyPatched && tmpScan.QualityNativeAa.AllModesPatched && tmpScan.QualityNativeAa.ActivePercent == effectivePercent);
                         if (tmpScan.State != PatchScanState.Patched || !tmpCrashOk || !tmpLiteOk || !tmpCyboOk || !tmpNaaOk)
                         {
                             tempValidationFailed = true;
@@ -4023,10 +4415,17 @@ namespace NovaFSR
             {
                 if (!replaced)
                 {
-                    state.PendingRecovery = false;
-                    state.BootTaskArmed = false;
-                    SaveState(state);
-                    DisarmBootRecoveryTask();
+                    if (!isHotRepatch)
+                    {
+                        state.PendingRecovery = false;
+                        state.BootTaskArmed = false;
+                        SaveState(state);
+                        DisarmBootRecoveryTask();
+                    }
+                    else if (armedInThisAttempt)
+                    {
+                        DisarmBootRecoveryTask();
+                    }
                 }
                 if (tempValidationFailed)
                     return OperationResult.Fail(validationFailReason);
@@ -4042,24 +4441,41 @@ namespace NovaFSR
                 return OperationResult.Fail("补丁替换后哈希核验未通过，已自动回滚至官方原版。");
             }
 
+            if (isHotRepatch && !enableBootSelfHeal && wasBootTaskArmed)
+            {
+                DisarmBootRecoveryTask();
+            }
+            state.BootTaskArmed = enableBootSelfHeal;
             state.PatchedSha256 = finalSha;
             SaveState(state);
-            AppendLog("guard.log", string.Format("Applied patch P2=0x{0:X}, P3_CrashFix={1}, P4_Fsr4Lite={2}, P5_CybomanExact={3}({4},inPlace={5},moved={6},refs={7}), P6_QualityRatio={8:0.0}x -> {9} | BootTask={10}",
-                scan.PatchOffset, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch, cyboInPlace, cyboMoved, cyboRefs, applyCustomRatio ? effectiveRatio : 1.5f, targetPath, state.BootTaskArmed));
+            AppendLog("guard.log", string.Format("{0} patch P2=0x{1:X}, P3_CrashFix={2}, P4_Fsr4Lite={3}, P5_CybomanExact={4}({5},inPlace={6},moved={7},refs={8}), P6_AllModes={9}%({10:0.00}x) -> {11} | BootTask={12}",
+                isHotRepatch ? "Re-applied" : "Applied",
+                sourceScan.PatchOffset, applyCrashFix, applyLiteModel, applyCybomanExact, targetArch, cyboInPlace, cyboMoved, cyboRefs,
+                effectivePercent, effectiveRatio, targetPath, state.BootTaskArmed));
 
             var extras = new List<string>();
             if (applyCrashFix) extras.Add("三角洲防闪退内核修复");
             if (applyCybomanExact) extras.Add(string.Format("Cyboman Exact 加速 ({0} · {1} 个着色器)", targetArch.ToUpperInvariant(), cyboInPlace + cyboMoved));
-            else if (effectiveMode == Fsr4ModelMode.CybomanExact) extras.Add("Cyboman Exact 已跳过：" + (scan.CybomanExact != null ? scan.CybomanExact.StatusSummary : skipReason));
+            else if (effectiveMode == Fsr4ModelMode.CybomanExact) extras.Add("Cyboman Exact 已跳过：" + (sourceScan.CybomanExact != null ? sourceScan.CybomanExact.StatusSummary : skipReason));
             if (applyLiteModel) extras.Add("FSR 4.1.2 Lite 高性能模型");
             else if (effectiveMode == Fsr4ModelMode.Lite) extras.Add("当前驱动不含 4.1.2 Lite，已使用默认模型");
-            if (applyCustomRatio) extras.Add(effectiveRatio <= 1.01f ? "质量档 1.0x Native AA" : string.Format("质量档 {0:0.0}x", effectiveRatio));
-            else if (wantsCustomRatio) extras.Add("质量档自定义倍率当前驱动未适配已跳过");
+            if (applyAllModesScale) extras.Add(string.Format("全档统一 {0}% ({1:0.00}×)", effectivePercent, effectiveRatio));
+            else extras.Add("全档渲染比例当前驱动未适配已跳过");
             string extraText = extras.Count > 0 ? ("（" + string.Join(" · ", extras.ToArray()) + "）") : "";
 
+            string shortModelName = effectiveMode == Fsr4ModelMode.CybomanExact ? "Exact" : (effectiveMode == Fsr4ModelMode.Lite ? "Lite" : "原版");
+            if (isHotRepatch)
+            {
+                string scalePart = applyAllModesScale
+                    ? string.Format(" · 全档 {0}% ({1:0.00}×)", effectivePercent, effectiveRatio)
+                    : "";
+                return OperationResult.Ok(string.Format("已切换至 {0}{1}{2}{3}",
+                    shortModelName, scalePart, extraText,
+                    state.BootTaskArmed ? "，开机自动还原已开启。" : "，重启后持久生效。"));
+            }
             return OperationResult.Ok(string.Format("FSR 4 补丁已生效{0}{1}",
                 extraText,
-                state.BootTaskArmed ? "，重启自愈已就绪。" : "。"));
+                state.BootTaskArmed ? "，开机自动还原已就绪。" : "，重启/关机后持久生效。"));
         }
 
         // ==================== Restore Original Driver (Driver-Update Aware, Backup-Auto-Discovery & Boot-Safe) ====================
@@ -4599,6 +5015,9 @@ namespace NovaFSR
                         st.BackupRelPath = Path.Combine("backups", Path.GetFileName(backupFull));
                     else
                         st.BackupRelPath = backupFull;
+                    st.LastAutoRecoveredUtc = string.Equals(logName, "boot_recover.log", StringComparison.OrdinalIgnoreCase)
+                        ? DateTime.UtcNow.ToString("o")
+                        : "";
                     SaveState(st);
                 }
             }
@@ -4823,6 +5242,7 @@ namespace NovaFSR
 
                 state.PendingRecovery = false;
                 state.BootTaskArmed = false;
+                state.LastAutoRecoveredUtc = "";
                 SaveState(state);
                 DisarmBootRecoveryTask();
                 return OperationResult.Ok("检测到显卡驱动已更新至新版本（" + matchedActive.ShownDriverVersion + "），当前新版驱动为官方原版且数字签名有效，已安全保留新驱动并清理旧状态。");
@@ -4844,6 +5264,7 @@ namespace NovaFSR
                 }
                 state.PendingRecovery = false;
                 state.BootTaskArmed = false;
+                state.LastAutoRecoveredUtc = "";
                 SaveState(state);
                 DisarmBootRecoveryTask();
                 return OperationResult.Ok("旧驱动路径已不存在（可能已被驱动更新清理），已清理恢复状态。");
@@ -4919,6 +5340,7 @@ namespace NovaFSR
                 }
                 state.PendingRecovery = false;
                 state.BootTaskArmed = false;
+                if (!isBootRecover) state.LastAutoRecoveredUtc = "";
                 SaveState(state);
                 DisarmBootRecoveryTask();
                 AppendLog(logName, "Target verified as clean original. Disarmed boot task.");
@@ -4936,6 +5358,7 @@ namespace NovaFSR
                     SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
                     state.PendingRecovery = false;
                     state.BootTaskArmed = false;
+                    state.LastAutoRecoveredUtc = "";
                     SaveState(state);
                     DisarmBootRecoveryTask();
                     return OperationResult.Ok("当前驱动文件已更新为官方有效签名版本，已拒绝使用旧备份覆盖并清理状态。");
@@ -5005,6 +5428,7 @@ namespace NovaFSR
             SweepRemainingPatchedGpus(logName, activeGpus, targetPath, maxRetrySeconds);
             state.PendingRecovery = false;
             state.BootTaskArmed = false;
+            state.LastAutoRecoveredUtc = isBootRecover ? DateTime.UtcNow.ToString("o") : "";
             SaveState(state);
             DisarmBootRecoveryTask();
 
@@ -5137,11 +5561,22 @@ namespace NovaFSR
                          signer.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0);
 
                     bool vendorCandidate = sig.IsValid && !isAmd;
+                    bool nonRsa4096Risk = false;
+                    if (vendorCandidate)
+                    {
+                        if (sig.PublicKeyEncodedBytes > 0 && sig.PublicKeyEncodedBytes != 0x21B)
+                            nonRsa4096Risk = true;
+                        else if (sig.PublicKeyEncodedBytes == 0 && sig.PublicKeySizeBits > 0 && sig.PublicKeySizeBits != 4096)
+                            nonRsa4096Risk = true;
+                    }
+
                     string verdict;
                     if (!sig.IsValid)
                         verdict = "无有效签名 / 已被修改（可能被驱动拦截）";
                     else if (isAmd)
                         verdict = "AMD 官方签名（驱动原生识别，通常无需本工具）";
+                    else if (nonRsa4096Risk)
+                        verdict = string.Format("厂商自签名 FSR 3.1（注意：签名公钥非 RSA-4096 / {0}B，可能被驱动 P2 前置长度校验拦截）", sig.PublicKeyEncodedBytes > 0 ? sig.PublicKeyEncodedBytes.ToString() : (sig.PublicKeySizeBits + "bit"));
                     else
                         verdict = "厂商自签名 FSR 3.1（适用本工具！）";
 
@@ -5157,7 +5592,9 @@ namespace NovaFSR
                         SignatureValid = sig.IsValid,
                         SignerName = string.IsNullOrWhiteSpace(signer) ? "无签名" : signer,
                         Verdict = verdict,
-                        IsVendorSignedCandidate = vendorCandidate
+                        IsVendorSignedCandidate = vendorCandidate,
+                        PublicKeyBits = sig.PublicKeySizeBits,
+                        IsNonRsa4096Risk = nonRsa4096Risk
                     });
                 }
 
@@ -5410,6 +5847,224 @@ namespace NovaFSR
             }
         }
 
+        // ==================== AMD Adrenalin Per-Game Profile User.blb Inspection ====================
+        public static string DefaultAdrenalinUserBlbPath
+        {
+            get
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                return Path.Combine(localApp, @"ATI\ACE\APL\User.blb");
+            }
+        }
+
+        public static UserBlbInspectionResult InspectAdrenalinUserBlb(string customPath = null)
+        {
+            string path = string.IsNullOrWhiteSpace(customPath) ? DefaultAdrenalinUserBlbPath : customPath;
+            var res = new UserBlbInspectionResult { FilePath = path };
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    res.Exists = false;
+                    res.Summary = "未存在 User.blb（无单游戏覆盖冲突）";
+                    return res;
+                }
+                res.Exists = true;
+
+                byte[] data;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (fs.Length > 16 * 1024 * 1024)
+                    {
+                        res.Summary = string.Format("User.blb 体积异常 ({0:0.0} MB)，跳过解析", fs.Length / (1024.0 * 1024.0));
+                        return res;
+                    }
+                    data = new byte[fs.Length];
+                    int readTotal = 0;
+                    while (readTotal < data.Length)
+                    {
+                        int n = fs.Read(data, readTotal, data.Length - readTotal);
+                        if (n <= 0) break;
+                        readTotal += n;
+                    }
+                }
+
+                if (data.Length < 0x60 || data[0] != (byte)'B' || data[1] != (byte)'W' || data[2] != (byte)'J' || data[3] != (byte)'E')
+                {
+                    res.Summary = "User.blb 非 BWJE 格式或已损坏";
+                    return res;
+                }
+
+                const int baseOff = 0x60;
+                uint s4qOff = BitConverter.ToUInt32(data, 0x28 + 4 * 8);
+                uint s4qCnt = BitConverter.ToUInt32(data, 0x28 + 4 * 8 + 4);
+                long s4Start = baseOff + (long)s4qOff * 8L;
+                long s4End = s4Start + (long)s4qCnt * 8L;
+
+                if (s4Start >= baseOff && s4End <= data.Length && s4End > s4Start)
+                {
+                    res.ParsedOk = true;
+                    long off = s4Start;
+                    while (off + 32 <= s4End)
+                    {
+                        uint nameQOff = BitConverter.ToUInt32(data, (int)off + 4);
+                        uint nameByteLen = BitConverter.ToUInt32(data, (int)off + 8);
+                        uint kvBytes = BitConverter.ToUInt32(data, (int)off + 24);
+                        uint kvCnt = BitConverter.ToUInt32(data, (int)off + 28);
+
+                        if (kvCnt > 20000 || off + 32 + kvBytes > s4End)
+                            break;
+
+                        string profileName = "未知配置";
+                        long nameByteOff = baseOff + (long)nameQOff * 8L;
+                        if (nameByteLen > 0 && nameByteLen <= 1024 && nameByteOff >= baseOff && nameByteOff + nameByteLen <= data.Length)
+                        {
+                            try
+                            {
+                                string decoded = Encoding.Unicode.GetString(data, (int)nameByteOff, (int)nameByteLen).Trim('\0', ' ');
+                                if (!string.IsNullOrWhiteSpace(decoded)) profileName = decoded;
+                            }
+                            catch { }
+                        }
+
+                        long koff = off + 32;
+                        long kend = Math.Min(s4End, koff + kvBytes);
+                        for (uint i = 0; i < kvCnt; i++)
+                        {
+                            if (koff + 20 > kend) break;
+                            int kLen = 0;
+                            while (kLen < 16 && data[koff + kLen] != 0) kLen++;
+                            string key = Encoding.ASCII.GetString(data, (int)koff, kLen);
+                            uint vlen = BitConverter.ToUInt32(data, (int)koff + 16);
+                            long step = ((long)vlen + 0x1BL) & ~7L;
+                            if (step < 24 || koff + step > kend) break;
+
+                            if (string.Equals(key, "FsrOverride", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string val = "";
+                                if (vlen > 0 && koff + 20 + vlen <= kend)
+                                {
+                                    val = Encoding.Unicode.GetString(data, (int)koff + 20, (int)vlen).Trim('\0', ' ');
+                                }
+                                bool disabled = IsFsrOverrideValueDisabled(val);
+                                res.TotalEntries++;
+                                if (disabled)
+                                {
+                                    res.DisabledProfiles.Add(new UserBlbFsrOverrideEntry
+                                    {
+                                        ProfileName = profileName,
+                                        RawValue = val,
+                                        IsDisabled = true
+                                    });
+                                }
+                            }
+                            koff += step;
+                        }
+
+                        long nextOff = kvBytes > 0 ? (off + 32 + kvBytes) : koff;
+                        if (nextOff <= off) break;
+                        off = nextOff;
+                    }
+                }
+
+                // Fallback 8-byte aligned scan if structured walk found no FsrOverride entries
+                if (res.TotalEntries == 0)
+                {
+                    byte[] needle = Encoding.ASCII.GetBytes("FsrOverride\0\0\0\0\0");
+                    for (int off = baseOff; off + 24 <= data.Length; off += 8)
+                    {
+                        bool match = true;
+                        for (int j = 0; j < needle.Length; j++)
+                        {
+                            if (data[off + j] != needle[j]) { match = false; break; }
+                        }
+                        if (!match) continue;
+                        uint vlen = BitConverter.ToUInt32(data, off + 16);
+                        if (vlen == 0 || vlen > 512 || (vlen % 2) != 0 || off + 20 + vlen > data.Length)
+                            continue;
+                        string val = Encoding.Unicode.GetString(data, off + 20, (int)vlen).Trim('\0', ' ');
+                        if (val.IndexOf("::", StringComparison.Ordinal) < 0)
+                            continue;
+                        res.ParsedOk = true;
+                        res.TotalEntries++;
+                        if (IsFsrOverrideValueDisabled(val))
+                        {
+                            res.DisabledProfiles.Add(new UserBlbFsrOverrideEntry
+                            {
+                                ProfileName = "配置偏移 0x" + off.ToString("X"),
+                                RawValue = val,
+                                IsDisabled = true
+                            });
+                        }
+                    }
+                }
+
+                if (res.DisabledProfiles.Count > 0)
+                {
+                    res.Summary = string.Format("检测到 {0} 条单游戏 FsrOverride=0 覆盖（可能静默屏蔽全局开关）", res.DisabledProfiles.Count);
+                }
+                else if (res.TotalEntries > 0)
+                {
+                    res.Summary = string.Format("已检查 {0} 条 FsrOverride 配置，无禁用覆盖", res.TotalEntries);
+                }
+                else
+                {
+                    res.Summary = res.ParsedOk ? "未发现单游戏 FsrOverride 覆盖项" : "未解析到 FsrOverride 项";
+                }
+            }
+            catch (Exception ex)
+            {
+                res.Summary = "解析 User.blb 失败：" + ex.Message;
+            }
+            return res;
+        }
+
+        private static bool IsFsrOverrideValueDisabled(string rawVal)
+        {
+            if (string.IsNullOrWhiteSpace(rawVal)) return false;
+            int idx = rawVal.IndexOf("::", StringComparison.Ordinal);
+            if (idx < 0) return false;
+            string after = rawVal.Substring(idx + 2).Trim();
+            var m = Regex.Match(after, @"^(-?\d+)");
+            if (!m.Success) return false;
+            int parsed;
+            return int.TryParse(m.Groups[1].Value, out parsed) && parsed == 0;
+        }
+
+        public static OperationResult BackupAndResetAdrenalinUserBlb()
+        {
+            string path = DefaultAdrenalinUserBlbPath;
+            try
+            {
+                if (!File.Exists(path))
+                    return OperationResult.Ok("未检测到 User.blb，无需重置。");
+
+                Directory.CreateDirectory(BackupDir);
+                string bakName = "User.blb." + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".bak";
+                string bakPath = Path.Combine(BackupDir, bakName);
+                File.Copy(path, bakPath, true);
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (IOException ioEx)
+                {
+                    return OperationResult.Fail("User.blb 正在被 AMD Adrenalin 占用，已备份至：\n" + bakPath + "\n\n请先完全退出 RadeonSoftware.exe 后重试，或在 Adrenalin →「游戏」中重置对应游戏配置文件。\n(" + ioEx.Message + ")");
+                }
+                catch (UnauthorizedAccessException uaEx)
+                {
+                    return OperationResult.Fail("无法删除 User.blb（权限不足或被占用），已备份至：\n" + bakPath + "\n(" + uaEx.Message + ")");
+                }
+
+                AppendLog("guard.log", "Reset Adrenalin User.blb -> backup=" + bakPath);
+                return OperationResult.Ok("已备份并重置 Adrenalin 单游戏配置（User.blb）。\n备份位置：" + bakPath + "\n\n请重启 AMD Adrenalin 与游戏后测试 FSR 4。");
+            }
+            catch (Exception ex)
+            {
+                return OperationResult.Fail("备份或重置 User.blb 失败：" + ex.Message);
+            }
+        }
+
         // ==================== Anti-Crash Utilities (Shader Cache & TDR Timeout) ====================
         public static ShaderCacheCleanResult ClearAmdShaderCaches()
         {
@@ -5522,6 +6177,13 @@ namespace NovaFSR
             sb.AppendLine("ResolvedPak: " + CybomanExactPakPath + " (Exists=" + File.Exists(CybomanExactPakPath) + ")");
             var sacSt = GetSmartAppControlState();
             sb.AppendLine("BootTaskArmed: " + IsBootRecoveryTaskArmed() + " | TdrDelay: " + GetTdrDelaySeconds() + "s | WuBlocked: " + CheckDriverAutoUpdateStatus().WuDriverUpdatesBlocked + " | Watermark: " + IsFsr4WatermarkEnabled() + " | SmartAppControl: " + sacSt + " (" + DescribeSmartAppControlState(sacSt) + ")");
+            var blbRes = InspectAdrenalinUserBlb();
+            sb.AppendLine("AdrenalinUserBlb: Exists=" + blbRes.Exists + " | Parsed=" + blbRes.ParsedOk + " | Entries=" + blbRes.TotalEntries + " | Disabled=" + blbRes.DisabledProfiles.Count + " | " + blbRes.Summary);
+            for (int bi = 0; bi < blbRes.DisabledProfiles.Count; bi++)
+            {
+                var ent = blbRes.DisabledProfiles[bi];
+                sb.AppendLine("  - UserBlbDisabled: " + ent.ProfileName + " => " + ent.RawValue);
+            }
 
             var state = LoadState();
             sb.AppendLine("GuardState: " + (state == null ? "NONE" : string.Format("Pending={0}, Target={1}, Backup={2}, PatchedAt={3}",
@@ -5537,6 +6199,15 @@ namespace NovaFSR
             {
                 var sp = GpuSpoofEngine.InspectGpu(g);
                 sb.AppendLine("  - Display: " + g.DisplayName + " | OrigHW: " + (sp.OriginalHardwareName ?? "?") + " | SpoofState: " + sp.State);
+                if (sp.State != GpuSpoofState.Original)
+                {
+                    sb.AppendLine(string.Format("    SpoofDiag: InfPath={0} | MatchingId={1} | DevDesc={2} | DrvDesc={3} | AdapterStr={4}",
+                        sp.InfPath ?? "",
+                        sp.MatchingDeviceId ?? "",
+                        sp.RawDeviceDesc ?? "",
+                        sp.RawDriverDesc ?? "",
+                        sp.RawAdapterString ?? ""));
+                }
                 sb.AppendLine("    PNP: " + g.PnpDeviceId + " | iGPU=" + g.IsLikelyIntegrated + " | Status=" + g.Status + " | Driver=" + g.ShownDriverVersion + " (" + g.DriverVersion + ")");
                 string umdPath;
                 var fsrOvr = GetGpuFsrOverrideState(g, out umdPath);
@@ -5556,10 +6227,12 @@ namespace NovaFSR
                 if (g.Scan != null && g.Scan.CybomanExact != null)
                     sb.AppendLine("    CybomanExact: Pak=" + g.Scan.CybomanExact.PakPresent + " | Arch=" + g.Scan.CybomanExact.TargetArch + " | Avail=" + g.Scan.CybomanExact.Available + " | Patched=" + g.Scan.CybomanExact.AlreadyPatched + " | " + g.Scan.CybomanExact.StatusSummary);
                 if (g.Scan != null && g.Scan.QualityNativeAa != null)
-                    sb.AppendLine(string.Format("    QualityNativeAa: Avail={0} | Patched={1} | Custom={2} | Ratio={3:0.0}x | {4}",
+                    sb.AppendLine(string.Format("    QualityNativeAa: Avail={0} | Patched={1} | Custom={2} | AllModes={3} | Pct={4}% | Ratio={5:0.00}x | {6}",
                         g.Scan.QualityNativeAa.Available,
                         g.Scan.QualityNativeAa.AlreadyPatched,
                         g.Scan.QualityNativeAa.SupportsCustomRatios,
+                        g.Scan.QualityNativeAa.AllModesPatched,
+                        g.Scan.QualityNativeAa.ActivePercent > 0 ? g.Scan.QualityNativeAa.ActivePercent : ScaleRatioToPercent(g.Scan.QualityNativeAa.ActiveRatio > 0f ? g.Scan.QualityNativeAa.ActiveRatio : 1.5f),
                         g.Scan.QualityNativeAa.ActiveRatio > 0f ? g.Scan.QualityNativeAa.ActiveRatio : 1.5f,
                         g.Scan.QualityNativeAa.StatusSummary));
             }

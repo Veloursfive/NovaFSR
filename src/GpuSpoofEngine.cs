@@ -53,6 +53,11 @@ namespace NovaFSR
         public bool CanSpoof { get; set; }
         public bool CanRestore { get; set; }
         public GpuSpoofRecord Record { get; set; }
+        public string InfPath { get; set; }
+        public string MatchingDeviceId { get; set; }
+        public string RawDeviceDesc { get; set; }
+        public string RawDriverDesc { get; set; }
+        public string RawAdapterString { get; set; }
     }
 
     public static class GpuSpoofEngine
@@ -224,7 +229,7 @@ namespace NovaFSR
                 };
             }
 
-            string infOriginalName = ResolveOriginalNameFromInf(enumDeviceDesc, infPath, matchingDevId);
+            string infOriginalName = ResolveOriginalNameFromInf(enumDeviceDesc, infPath, matchingDevId, gpu.PnpDeviceId);
             string deviceDescNormalized = ExtractDisplayPart(enumDeviceDesc);
             string friendlyNormalized = ExtractDisplayPart(enumFriendlyName);
             string currentShown = !string.IsNullOrWhiteSpace(driverDesc) ? driverDesc.Trim() : (gpu.DisplayName ?? "").Trim();
@@ -259,6 +264,11 @@ namespace NovaFSR
                         CanSpoof = false,
                         CanRestore = true,
                         Record = rec,
+                        InfPath = infPath,
+                        MatchingDeviceId = matchingDevId,
+                        RawDeviceDesc = enumDeviceDesc,
+                        RawDriverDesc = driverDesc,
+                        RawAdapterString = adapterStrText,
                         Summary = string.Format("本机另一张显卡（{0}）存在未还原的 {1} 记录，请先点击「还原型号」还原原卡", oldOrigName, spoofLabel)
                     };
                 }
@@ -295,6 +305,11 @@ namespace NovaFSR
                         CurrentDisplayName = currentShown,
                         CanSpoof = true,
                         CanRestore = false,
+                        InfPath = infPath,
+                        MatchingDeviceId = matchingDevId,
+                        RawDeviceDesc = enumDeviceDesc,
+                        RawDriverDesc = driverDesc,
+                        RawAdapterString = adapterStrText,
                         Summary = string.Format("硬件原型号：{0}（原版）", groundTruth)
                     };
                 }
@@ -311,6 +326,11 @@ namespace NovaFSR
                         CanSpoof = false,
                         CanRestore = true,
                         Record = rec,
+                        InfPath = infPath,
+                        MatchingDeviceId = matchingDevId,
+                        RawDeviceDesc = enumDeviceDesc,
+                        RawDriverDesc = driverDesc,
+                        RawAdapterString = adapterStrText,
                         Summary = string.Format("已改为 {0}（原型号：{1}）", rec.SpoofedName, groundTruth)
                     };
                 }
@@ -324,6 +344,11 @@ namespace NovaFSR
                     CurrentDisplayName = currentShown,
                     CanSpoof = false,
                     CanRestore = false,
+                    InfPath = infPath,
+                    MatchingDeviceId = matchingDevId,
+                    RawDeviceDesc = enumDeviceDesc,
+                    RawDriverDesc = driverDesc,
+                    RawAdapterString = adapterStrText,
                     Summary = string.Format("检测到型号已被外部工具修改（当前：{0} / 原型号：{1}），请先自行还原", currentShown, groundTruth)
                 };
             }
@@ -361,6 +386,11 @@ namespace NovaFSR
                     CurrentDisplayName = currentShown,
                     CanSpoof = false,
                     CanRestore = false,
+                    InfPath = infPath,
+                    MatchingDeviceId = matchingDevId,
+                    RawDeviceDesc = enumDeviceDesc,
+                    RawDriverDesc = driverDesc,
+                    RawAdapterString = adapterStrText,
                     Summary = string.Format("检测到显卡型号已被修改（当前：{0} / 原型号：{1}），请先用原工具还原后再操作", currentShown, origLabel)
                 };
             }
@@ -374,6 +404,11 @@ namespace NovaFSR
                 CurrentDisplayName = currentShown,
                 CanSpoof = true,
                 CanRestore = false,
+                InfPath = infPath,
+                MatchingDeviceId = matchingDevId,
+                RawDeviceDesc = enumDeviceDesc,
+                RawDriverDesc = driverDesc,
+                RawAdapterString = adapterStrText,
                 Summary = string.Format("硬件原型号：{0}（原版未修改）", groundTruth)
             };
         }
@@ -834,7 +869,7 @@ namespace NovaFSR
             return validBytes > 0 ? Encoding.Unicode.GetString(bytes, 0, validBytes).Trim() : "";
         }
 
-        private static string ResolveOriginalNameFromInf(string enumDeviceDesc, string infPath, string matchingDevId)
+        private static string ResolveOriginalNameFromInf(string enumDeviceDesc, string infPath, string matchingDevId, string pnpDeviceId)
         {
             string infFileName = !string.IsNullOrWhiteSpace(infPath) ? Path.GetFileName(infPath.Trim()) : "";
             string tokenKey = "";
@@ -864,10 +899,11 @@ namespace NovaFSR
                         using (var sr = new StreamReader(fullInf, Encoding.Default, true))
                             content = sr.ReadToEnd();
 
-                        // If DeviceDesc was stripped of %key%, locate %key% by MatchingDeviceId inside INF
-                        if (string.IsNullOrWhiteSpace(tokenKey) && !string.IsNullOrWhiteSpace(matchingDevId))
+                        // If DeviceDesc was stripped of %key%, locate %key% by exact HWID priority inside INF
+                        if (string.IsNullOrWhiteSpace(tokenKey) &&
+                            (!string.IsNullOrWhiteSpace(matchingDevId) || !string.IsNullOrWhiteSpace(pnpDeviceId)))
                         {
-                            tokenKey = FindInfStringKeyByHardwareId(content, matchingDevId);
+                            tokenKey = FindInfStringKeyByHardwareId(content, matchingDevId, pnpDeviceId);
                         }
 
                         if (!string.IsNullOrWhiteSpace(tokenKey))
@@ -884,25 +920,114 @@ namespace NovaFSR
             return fallbackDesc;
         }
 
-        private static string FindInfStringKeyByHardwareId(string infContent, string matchingDevId)
+        private static string FindInfStringKeyByHardwareId(string infContent, string matchingDevId, string pnpDeviceId)
         {
-            if (string.IsNullOrWhiteSpace(infContent) || string.IsNullOrWhiteSpace(matchingDevId))
+            if (string.IsNullOrWhiteSpace(infContent))
                 return "";
 
-            string target = matchingDevId.Trim();
+            // Build prioritized exact HWID candidates (SUBSYS+REV > matchingDevId > SUBSYS > DEV+REV > DEV)
+            var candidates = new List<string>();
+            Action<string> addCandidate = id =>
+            {
+                if (string.IsNullOrWhiteSpace(id)) return;
+                string norm = id.Trim();
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (string.Equals(candidates[i], norm, StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+                candidates.Add(norm);
+            };
+
+            string pciBase = "";
+            if (!string.IsNullOrWhiteSpace(pnpDeviceId))
+            {
+                string trimmedPnp = pnpDeviceId.Trim();
+                int firstSlash = trimmedPnp.IndexOf('\\');
+                if (firstSlash >= 0)
+                {
+                    int secondSlash = trimmedPnp.IndexOf('\\', firstSlash + 1);
+                    pciBase = secondSlash > firstSlash ? trimmedPnp.Substring(0, secondSlash) : trimmedPnp;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(pciBase))
+            {
+                addCandidate(pciBase);
+            }
+            if (!string.IsNullOrWhiteSpace(matchingDevId))
+            {
+                addCandidate(matchingDevId);
+            }
+
+            string venDevSource = !string.IsNullOrWhiteSpace(pciBase) ? pciBase : (matchingDevId ?? "");
+            var mVen = Regex.Match(venDevSource, @"(PCI\\VEN_[0-9A-Fa-f]{4}&DEV_[0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+            if (mVen.Success)
+            {
+                string venDev = mVen.Groups[1].Value;
+                var mSub = Regex.Match(venDevSource, @"(&SUBSYS_[0-9A-Fa-f]{8})", RegexOptions.IgnoreCase);
+                var mRev = Regex.Match(venDevSource, @"(&REV_[0-9A-Fa-f]{2})", RegexOptions.IgnoreCase);
+                if (mSub.Success)
+                    addCandidate(venDev + mSub.Groups[1].Value);
+                if (mRev.Success)
+                    addCandidate(venDev + mRev.Groups[1].Value);
+                addCandidate(venDev);
+            }
+
+            if (candidates.Count == 0)
+                return "";
+
+            int bestRank = int.MaxValue;
+            string bestKey = "";
+
             using (var sr = new StringReader(infContent))
             {
                 string line;
                 while ((line = sr.ReadLine()) != null)
                 {
-                    if (line.IndexOf(target, StringComparison.OrdinalIgnoreCase) < 0)
+                    string clean = StripInfComment(line).Trim();
+                    if (clean.Length == 0 || clean.StartsWith("["))
                         continue;
-                    var m = Regex.Match(line.Trim(), @"^""?%([^%]+)%""?\s*=");
-                    if (m.Success)
-                        return m.Groups[1].Value.Trim();
+
+                    var m = Regex.Match(clean, @"^""?%([^%]+)%""?\s*=\s*[^,]+,\s*(.+)$");
+                    if (!m.Success)
+                        continue;
+
+                    string key = m.Groups[1].Value.Trim();
+                    string rhs = m.Groups[2].Value;
+                    string[] ids = rhs.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int j = 0; j < ids.Length; j++)
+                    {
+                        string hwid = ids[j].Trim().Trim('"');
+                        if (hwid.Length == 0) continue;
+                        for (int r = 0; r < candidates.Count && r < bestRank; r++)
+                        {
+                            if (string.Equals(hwid, candidates[r], StringComparison.OrdinalIgnoreCase))
+                            {
+                                bestRank = r;
+                                bestKey = key;
+                                if (bestRank == 0)
+                                    return bestKey;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            return "";
+            return bestKey;
+        }
+
+        private static string StripInfComment(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return "";
+            bool inQuote = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char ch = line[i];
+                if (ch == '"') inQuote = !inQuote;
+                else if (ch == ';' && !inQuote) return line.Substring(0, i);
+            }
+            return line;
         }
 
         private static string LookupInfStringValue(string infContent, string key)

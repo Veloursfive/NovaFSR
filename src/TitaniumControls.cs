@@ -1098,6 +1098,8 @@ namespace NovaFSR
         private static readonly Dictionary<UiThemeKind, DrawingBrush> LcdDotsCache = new Dictionary<UiThemeKind, DrawingBrush>();
         private static readonly Dictionary<UiThemeKind, DrawingBrush> VentCache = new Dictionary<UiThemeKind, DrawingBrush>();
         private static BitmapImage _hermesBackdrop;
+        private static BitmapImage _sponsorWechatQr;
+        private static BitmapImage _sponsorAlipayQr;
         private static string _customWallpaperCacheKey = "";
         private static BitmapSource _customWallpaperCache;
 
@@ -1297,6 +1299,26 @@ namespace NovaFSR
         public static BitmapSource GetHermesBackdropImage()
         {
             if (_hermesBackdrop != null) return _hermesBackdrop;
+            _hermesBackdrop = LoadPackBitmap("pack://application:,,,/NovaFSR;component/themes/hermes_throne.jpg");
+            return _hermesBackdrop;
+        }
+
+        public static BitmapSource GetSponsorWechatQrImage()
+        {
+            if (_sponsorWechatQr != null) return _sponsorWechatQr;
+            _sponsorWechatQr = LoadPackBitmap("pack://application:,,,/NovaFSR;component/sponsor/wechat_qr.png");
+            return _sponsorWechatQr;
+        }
+
+        public static BitmapSource GetSponsorAlipayQrImage()
+        {
+            if (_sponsorAlipayQr != null) return _sponsorAlipayQr;
+            _sponsorAlipayQr = LoadPackBitmap("pack://application:,,,/NovaFSR;component/sponsor/alipay_qr.png");
+            return _sponsorAlipayQr;
+        }
+
+        private static BitmapImage LoadPackBitmap(string packUri)
+        {
             try
             {
                 if (!UriParser.IsKnownScheme("pack"))
@@ -1309,12 +1331,11 @@ namespace NovaFSR
 
                 var bmp = new BitmapImage();
                 bmp.BeginInit();
-                bmp.UriSource = new Uri("pack://application:,,,/NovaFSR;component/themes/hermes_throne.jpg", UriKind.Absolute);
+                bmp.UriSource = new Uri(packUri, UriKind.Absolute);
                 bmp.CacheOption = BitmapCacheOption.OnLoad;
                 bmp.EndInit();
                 bmp.Freeze();
-                _hermesBackdrop = bmp;
-                return _hermesBackdrop;
+                return bmp;
             }
             catch
             {
@@ -1618,21 +1639,25 @@ namespace NovaFSR
 
     public class TitaniumKnobControl : Grid
     {
-        public event Action<int> StepChanged;
+        private static readonly int[] AnchorPercents = new int[] { 33, 50, 67, 75, 90, 100 };
+
+        public event Action<int> PercentChanged;
         public event Action LockedInteractionAttempted;
         public event Action UnavailableInteractionAttempted;
 
         private readonly Canvas _canvas;
         private readonly System.Windows.Shapes.Path[] _majorTicks = new System.Windows.Shapes.Path[6];
-        private readonly Button[] _stepButtons = new Button[6];
+        private readonly Button[] _anchorButtons = new Button[6];
         private readonly RotateTransform _knurledRotate;
         private readonly RotateTransform _needleRotate;
         private readonly TextBlock _ratioText;
+        private readonly System.Windows.Documents.Run _ratioNumRun;
+        private readonly System.Windows.Documents.Run _ratioSignRun;
         private readonly TextBlock _pctText;
         private readonly FrameworkElement _knobHitTarget;
         private readonly DispatcherTimer _sweepTickTimer;
 
-        private int _step = 15; // 10..15 -> 1.0x..1.5x
+        private int _percent = DriverEngine.DefaultScalePercent; // 33..100 (%)
         private bool _isLocked;
         private bool _supportsCustomRatios = true;
         private bool _isFeatureAvailable = true;
@@ -1652,6 +1677,8 @@ namespace NovaFSR
             Focusable = true;
             FocusVisualStyle = null;
             Background = Brushes.Transparent;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
             ToolTipService.SetShowOnDisabled(this, true);
 
             _sweepTickTimer = new DispatcherTimer(DispatcherPriority.Render);
@@ -1673,11 +1700,23 @@ namespace NovaFSR
                 Background = Brushes.Transparent
             };
 
+            // Map each anchor percent to its nearest tick index among 0..60
+            int[] majorTickIndices = new int[AnchorPercents.Length];
+            for (int a = 0; a < AnchorPercents.Length; a++)
+            {
+                majorTickIndices[a] = Math.Max(0, Math.Min(60, (int)Math.Round((AngleForPercent(AnchorPercents[a]) + 120.0) / 4.0)));
+            }
+
             // 1. 61 Ticks from -120deg to +120deg (step 4deg), with 1px engraved shadow underneath
             for (int k = 0; k <= 60; k++)
             {
-                bool isMajor = (k % 12 == 0);
-                bool isHalf = (k % 6 == 0);
+                int majorIdx = -1;
+                for (int a = 0; a < majorTickIndices.Length; a++)
+                {
+                    if (majorTickIndices[a] == k) { majorIdx = a; break; }
+                }
+                bool isMajor = (majorIdx >= 0);
+                bool isHalf = !isMajor && (k % 5 == 0);
                 double yTop = isMajor ? 44.0 : (isHalf ? 51.0 : 55.0);
                 double strokeW = isMajor ? 3.2 : (isHalf ? 2.1 : 1.3);
                 double angle = k * 4.0 - 120.0;
@@ -1706,7 +1745,7 @@ namespace NovaFSR
 
                 if (isMajor)
                 {
-                    _majorTicks[k / 12] = p;
+                    _majorTicks[majorIdx] = p;
                 }
             }
 
@@ -1798,7 +1837,7 @@ namespace NovaFSR
             _canvas.Children.Add(darkSeam);
 
             // 3. Rotating knurled metal outer ring (turns in lockstep with needle)
-            _knurledRotate = new RotateTransform(AngleForStep(_step), 122, 122);
+            _knurledRotate = new RotateTransform(AngleForPercent(_percent), 122, 122);
             var knurledImg = new Image
             {
                 Width = 244,
@@ -1853,7 +1892,7 @@ namespace NovaFSR
             _canvas.Children.Add(faceOutline);
 
             // 5. Rotating accent indicator needle on knob face
-            _needleRotate = new RotateTransform(AngleForStep(_step), 112, 112);
+            _needleRotate = new RotateTransform(AngleForPercent(_percent), 112, 112);
             var needleHost = new Grid
             {
                 Width = 224,
@@ -1886,7 +1925,7 @@ namespace NovaFSR
             Canvas.SetTop(needleHost, 88);
             _canvas.Children.Add(needleHost);
 
-            // 6. Center upright readout (ratio + percentage)
+            // 6. Center upright readout (percentage primary + ratio secondary)
             var centerStack = new StackPanel
             {
                 Width = 200,
@@ -1894,41 +1933,35 @@ namespace NovaFSR
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false
             };
+            _ratioNumRun = new System.Windows.Documents.Run("67")
+            {
+                FontFamily = TitaniumFonts.Serif,
+                FontSize = 52,
+                FontWeight = FontWeights.SemiBold
+            };
+            _ratioSignRun = new System.Windows.Documents.Run("%")
+            {
+                FontFamily = TitaniumFonts.Mono,
+                FontSize = 36,
+                FontWeight = FontWeights.SemiBold
+            };
             _ratioText = new TextBlock
             {
-                Text = "1.5×",
-                FontFamily = TitaniumFonts.Serif,
-                FontSize = 54,
-                FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.Ink,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(2, 6, 0, -4),
-                Effect = new DropShadowEffect
-                {
-                    Color = TitaniumPalette.TextEmbossedShadowColor,
-                    Opacity = TitaniumPalette.TextEmbossedShadowOpacity,
-                    ShadowDepth = 1.0,
-                    BlurRadius = TitaniumPalette.IsDarkTheme ? 4.0 : 0.5,
-                    Direction = 270
-                }
+                Margin = new Thickness(2, 6, 0, -4)
             };
+            _ratioText.Inlines.Add(_ratioNumRun);
+            _ratioText.Inlines.Add(_ratioSignRun);
             _pctText = new TextBlock
             {
-                Text = "67%",
+                Text = "1.50×",
                 FontFamily = TitaniumFonts.Mono,
-                FontSize = 18.5,
+                FontSize = 17.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.KnobPctText,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 2, 0, 0),
-                Effect = new DropShadowEffect
-                {
-                    Color = TitaniumPalette.TextEmbossedShadowColor,
-                    Opacity = TitaniumPalette.TextEmbossedShadowOpacity,
-                    ShadowDepth = 1.0,
-                    BlurRadius = TitaniumPalette.IsDarkTheme ? 3.0 : 0.5,
-                    Direction = 270
-                }
+                Margin = new Thickness(0, 2, 0, 0)
             };
             centerStack.Children.Add(_ratioText);
             centerStack.Children.Add(_pctText);
@@ -1954,40 +1987,25 @@ namespace NovaFSR
             _knobHitTarget = hitCircle;
             _canvas.Children.Add(hitCircle);
 
-            // 8. Six clickable scale buttons around outer perimeter
-            for (int i = 0; i < 6; i++)
+            // 8. Six clickable percentage preset buttons around outer perimeter
+            for (int i = 0; i < AnchorPercents.Length; i++)
             {
-                int stepVal = 10 + i;
-                double rad = (i * 48.0 - 120.0) * Math.PI / 180.0;
-                double cx = 200.0 + 184.0 * Math.Sin(rad);
-                double cy = 200.0 - 180.0 * Math.Cos(rad);
+                int pctVal = AnchorPercents[i];
+                double rad = AngleForPercent(pctVal) * Math.PI / 180.0;
+                double cx = 200.0 + 183.0 * Math.Sin(rad);
+                double cy = 200.0 - 179.0 * Math.Cos(rad);
 
-                var btn = CreateScaleLabelButton(string.Format("{0:0.0}", stepVal / 10.0), stepVal);
-                Canvas.SetLeft(btn, cx - 23.0);
-                Canvas.SetTop(btn, cy - 19.0);
+                var btn = CreateScaleLabelButton(string.Format("{0}%", pctVal), pctVal);
+                Canvas.SetLeft(btn, cx - 26.0);
+                Canvas.SetTop(btn, cy - 17.0);
                 _canvas.Children.Add(btn);
-                _stepButtons[i] = btn;
+                _anchorButtons[i] = btn;
             }
 
-            // 9. Engraved Bottom Label "渲染倍率"
-            var labelShadow = new TextBlock
-            {
-                Text = "渲染倍率",
-                Width = 140,
-                TextAlignment = TextAlignment.Center,
-                FontFamily = TitaniumFonts.Serif,
-                FontSize = 14,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = TitaniumPalette.KnobScaleShadow,
-                IsHitTestVisible = false
-            };
-            Canvas.SetLeft(labelShadow, 130);
-            Canvas.SetTop(labelShadow, 355);
-            _canvas.Children.Add(labelShadow);
-
+            // 9. Bottom Label "渲染比例"
             var label = new TextBlock
             {
-                Text = "渲染倍率",
+                Text = "渲染比例",
                 Width = 140,
                 TextAlignment = TextAlignment.Center,
                 FontFamily = TitaniumFonts.Serif,
@@ -2007,26 +2025,26 @@ namespace NovaFSR
             UpdateVisuals(false, true, false);
         }
 
-        public int Step { get { return _step; } }
-        public float Ratio { get { return _step / 10.0f; } }
+        public int Percent { get { return _percent; } }
+        public float Ratio { get { return DriverEngine.PercentToScaleRatio(_percent); } }
 
-        public void SetStep(int step, bool animate, bool raiseEvent)
+        public void SetPercent(int percent, bool animate, bool raiseEvent)
         {
-            int clamped = ClampStep(step);
-            bool changed = (clamped != _step);
-            double prevAngle = _needleRotate != null ? _needleRotate.Angle : AngleForStep(_step);
-            _step = clamped;
+            int clamped = ClampPercent(percent);
+            bool changed = (clamped != _percent);
+            double prevAngle = _needleRotate != null ? _needleRotate.Angle : AngleForPercent(_percent);
+            _percent = clamped;
             if (animate)
             {
-                StartInteractiveSweepTo(prevAngle, AngleForStep(_step), changed);
+                StartInteractiveSweepTo(prevAngle, AngleForPercent(_percent), changed);
             }
             else
             {
                 StopSweepTickTimer();
                 UpdateVisuals(false, true, false);
             }
-            if (changed && raiseEvent && StepChanged != null)
-                StepChanged(_step);
+            if (changed && raiseEvent && PercentChanged != null)
+                PercentChanged(_percent);
         }
 
         public void SetStateFlags(bool isLocked, bool isFeatureAvailable, bool supportsCustomRatios)
@@ -2040,26 +2058,26 @@ namespace NovaFSR
             UpdateVisuals(false, true, false);
         }
 
-        public int ComputeStepFromPointForTest(Point canvasPoint, double? previousAngle, out double? newLastAngle)
+        public int ComputePercentFromPointForTest(Point canvasPoint, double? previousAngle, out double? newLastAngle)
         {
             newLastAngle = previousAngle;
             double dx = canvasPoint.X - 200.0;
             double dy = canvasPoint.Y - 200.0;
             if (Math.Sqrt(dx * dx + dy * dy) < 36.0)
-                return _step;
+                return _percent;
 
             double deg = Math.Atan2(dx, -dy) * 180.0 / Math.PI;
             if (previousAngle.HasValue && Math.Abs(deg - previousAngle.Value) > 180.0)
-                return _step;
+                return _percent;
 
             newLastAngle = deg;
             if (Math.Abs(deg) > 150.0)
-                return _step;
+                return _percent;
 
-            return ClampToAllowed(10 + (int)Math.Round((deg + 120.0) / 48.0));
+            return ClampToAllowed(PercentForAngle(deg));
         }
 
-        public static double ComputeDampedAngleForTest(double rawDeg, int currentStep, bool supportsCustom)
+        public static double ComputeDampedAngleForTest(double rawDeg, int currentPercent, bool supportsCustom)
         {
             // Rubberized end-stop compression past -120..+120
             if (rawDeg < -120.0)
@@ -2073,78 +2091,82 @@ namespace NovaFSR
                 return 120.0 + 4.0 * Math.Tanh(excess / 14.0);
             }
 
-            double center = AngleForStep(ClampStep(currentStep));
-            double wellHalf = supportsCustom ? 25.5 : 120.0;
+            if (supportsCustom)
+                return rawDeg;
+
+            double center = AngleForPercent(ClampPercent(currentPercent));
             double delta = rawDeg - center;
             double absDelta = Math.Abs(delta);
-            if (absDelta <= wellHalf)
+            if (absDelta <= 60.0)
             {
-                double maxVisual = supportsCustom ? 21.0 : 28.0;
-                double u = wellHalf > 0.0 ? (absDelta / wellHalf) : 0.0;
+                double u = absDelta / 60.0;
                 if (u > 1.0) u = 1.0;
                 double curved = 0.26 * u + 0.74 * Math.Pow(u, 2.35);
-                return center + Math.Sign(delta) * maxVisual * curved;
+                return center + Math.Sign(delta) * 28.0 * curved;
             }
             return rawDeg;
         }
 
         private int ClampToAllowed(int candidate)
         {
-            int c = ClampStep(candidate);
+            int c = ClampPercent(candidate);
             if (_supportsCustomRatios) return c;
-            return (c <= 12) ? 10 : 15;
+            return (c >= 84) ? 100 : DriverEngine.DefaultScalePercent;
         }
 
-        private static int ClampStep(int v)
+        private static int ClampPercent(int v)
         {
-            if (v < 10) return 10;
-            if (v > 15) return 15;
-            return v;
+            return DriverEngine.ClampScalePercent(v);
         }
 
-        private static double AngleForStep(int step)
+        private static double AngleForPercent(int pct)
         {
-            return (step - 10) * 48.0 - 120.0;
+            return -120.0 + (ClampPercent(pct) - 33) * 240.0 / 67.0;
         }
 
-        private Button CreateScaleLabelButton(string text, int stepVal)
+        private static int PercentForAngle(double deg)
+        {
+            double clampedDeg = deg;
+            if (clampedDeg < -120.0) clampedDeg = -120.0;
+            if (clampedDeg > 120.0) clampedDeg = 120.0;
+            return ClampPercent(33 + (int)Math.Round((clampedDeg + 120.0) * 67.0 / 240.0));
+        }
+
+        private static bool IsAnchorPercent(int pct)
+        {
+            for (int i = 0; i < AnchorPercents.Length; i++)
+            {
+                if (AnchorPercents[i] == pct) return true;
+            }
+            return false;
+        }
+
+        private Button CreateScaleLabelButton(string text, int pctVal)
         {
             var btn = new Button
             {
-                Width = 46,
-                Height = 38,
+                Width = 52,
+                Height = 34,
                 Content = text,
-                Tag = stepVal,
+                Tag = pctVal,
                 Cursor = Cursors.Hand,
                 FontFamily = TitaniumFonts.Mono,
-                FontSize = 16.5,
+                FontSize = 14.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TitaniumPalette.Ink,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Focusable = true
             };
-            System.Windows.Automation.AutomationProperties.SetName(btn, text + " 倍");
+            System.Windows.Automation.AutomationProperties.SetName(btn, text);
 
             var tpl = new ControlTemplate(typeof(Button));
             var bd = new FrameworkElementFactory(typeof(Border));
             bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
-            var g = new FrameworkElementFactory(typeof(Grid));
-
-            var sh = new FrameworkElementFactory(typeof(TextBlock));
-            sh.SetValue(TextBlock.TextProperty, text);
-            sh.SetValue(TextBlock.ForegroundProperty, TitaniumPalette.KnobScaleShadow);
-            sh.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-            sh.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-            sh.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 1.2, 0, 0));
-
             var cp = new FrameworkElementFactory(typeof(ContentPresenter));
             cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
             cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
-
-            g.AppendChild(sh);
-            g.AppendChild(cp);
-            bd.AppendChild(g);
+            bd.AppendChild(cp);
             tpl.VisualTree = bd;
 
             var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
@@ -2165,10 +2187,10 @@ namespace NovaFSR
                     if (LockedInteractionAttempted != null) LockedInteractionAttempted();
                     return;
                 }
-                int target = ClampToAllowed(stepVal);
-                if (target != _step)
+                int target = ClampToAllowed(pctVal);
+                if (target != _percent)
                 {
-                    SetStep(target, true, true);
+                    SetPercent(target, true, true);
                 }
                 else
                 {
@@ -2197,7 +2219,7 @@ namespace NovaFSR
             _isDragging = true;
             _lastDragAngle = null;
             _endStopPlayedForCurrentHit = false;
-            _lastMinorTickIndex = (int)Math.Round(AngleForStep(_step) / 4.0);
+            _lastMinorTickIndex = (int)Math.Round(AngleForPercent(_percent) / 4.0);
             _knobHitTarget.CaptureMouse();
             _knobHitTarget.Cursor = Cursors.Hand;
             HandleDragPoint(e.GetPosition(_canvas));
@@ -2228,9 +2250,9 @@ namespace NovaFSR
             _endStopPlayedForCurrentHit = false;
             if (_knobHitTarget.IsMouseCaptured) _knobHitTarget.ReleaseMouseCapture();
 
-            double targetAngle = AngleForStep(_step);
+            double targetAngle = AngleForPercent(_percent);
             double displaced = Math.Abs(_needleRotate.Angle - targetAngle);
-            AnimateBothTransforms(targetAngle, 155, new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.30 });
+            AnimateBothTransforms(targetAngle, 145, new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.28 });
             if (displaced > 4.0)
                 KnobAcousticEngine.PlayMinorTick();
         }
@@ -2250,15 +2272,16 @@ namespace NovaFSR
             // Rubberized end-stop resistance past -120..+120
             if (deg < -120.0 || deg > 120.0)
             {
-                double stopAngle = ComputeDampedAngleForTest(deg, _step, _supportsCustomRatios);
+                double stopAngle = ComputeDampedAngleForTest(deg, _percent, _supportsCustomRatios);
                 SetBothTransformsImmediate(stopAngle);
-                int stopStep = deg < -120.0 ? 10 : 15;
-                if (stopStep != _step)
+                int stopPct = deg < -120.0 ? (_supportsCustomRatios ? DriverEngine.MinScalePercent : DriverEngine.DefaultScalePercent) : DriverEngine.MaxScalePercent;
+                if (stopPct != _percent)
                 {
-                    _step = stopStep;
-                    UpdateVisuals(false, true, false);
+                    _percent = stopPct;
+                    _lastMinorTickIndex = (int)Math.Round(AngleForPercent(_percent) / 4.0);
+                    UpdateVisuals(false, false, false);
                     KnobAcousticEngine.PlayMajorDetent();
-                    if (StepChanged != null) StepChanged(_step);
+                    if (PercentChanged != null) PercentChanged(_percent);
                 }
                 else if (!_endStopPlayedForCurrentHit)
                 {
@@ -2269,40 +2292,59 @@ namespace NovaFSR
             }
             _endStopPlayedForCurrentHit = false;
 
-            double curCenter = AngleForStep(_step);
-            double breakaway = _supportsCustomRatios ? 25.5 : 120.0;
-
-            if (Math.Abs(deg - curCenter) < breakaway)
+            if (!_supportsCustomRatios)
             {
-                // Viscous magnetic pull inside the current detent well
-                double damped = ComputeDampedAngleForTest(deg, _step, _supportsCustomRatios);
-                SetBothTransformsImmediate(damped);
-
-                int tickIdx = (int)Math.Round(damped / 4.0);
-                if (tickIdx != _lastMinorTickIndex)
+                double curCenter = AngleForPercent(_percent);
+                if (Math.Abs(deg - curCenter) < 60.0)
                 {
-                    _lastMinorTickIndex = tickIdx;
-                    KnobAcousticEngine.PlayMinorTick();
+                    double damped = ComputeDampedAngleForTest(deg, _percent, false);
+                    SetBothTransformsImmediate(damped);
+                    int tickIdx = (int)Math.Round(damped / 4.0);
+                    if (tickIdx != _lastMinorTickIndex)
+                    {
+                        _lastMinorTickIndex = tickIdx;
+                        KnobAcousticEngine.PlayMinorTick();
+                    }
+                    return;
+                }
+                int snapPct = ClampToAllowed(PercentForAngle(deg));
+                if (snapPct != _percent)
+                {
+                    _percent = snapPct;
+                    double snapAngle = AngleForPercent(_percent);
+                    _lastMinorTickIndex = (int)Math.Round(snapAngle / 4.0);
+                    UpdateTextAndTicksOnly();
+                    AnimateBothTransforms(snapAngle, 105, new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.28 });
+                    KnobAcousticEngine.PlayMajorDetent();
+                    if (PercentChanged != null) PercentChanged(_percent);
                 }
                 return;
             }
 
-            // Crossed breakaway threshold -> snap to adjacent allowed detent
-            int rawCandidate = ClampToAllowed(10 + (int)Math.Round((deg + 120.0) / 48.0));
-            if (rawCandidate != _step)
+            // Continuous 1%-step dragging across 33%..100%
+            SetBothTransformsImmediate(deg);
+            int targetPct = PercentForAngle(deg);
+            int curTickIdx = (int)Math.Round(deg / 4.0);
+            if (targetPct != _percent)
             {
-                _step = rawCandidate;
-                double snapAngle = AngleForStep(_step);
-                _lastMinorTickIndex = (int)Math.Round(snapAngle / 4.0);
+                _percent = targetPct;
                 UpdateTextAndTicksOnly();
-                AnimateBothTransforms(snapAngle, 105, new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.28 });
-                KnobAcousticEngine.PlayMajorDetent();
-                if (StepChanged != null) StepChanged(_step);
+                if (IsAnchorPercent(_percent))
+                {
+                    _lastMinorTickIndex = curTickIdx;
+                    KnobAcousticEngine.PlayMajorDetent();
+                }
+                else if (curTickIdx != _lastMinorTickIndex)
+                {
+                    _lastMinorTickIndex = curTickIdx;
+                    KnobAcousticEngine.PlayMinorTick();
+                }
+                if (PercentChanged != null) PercentChanged(_percent);
             }
-            else
+            else if (curTickIdx != _lastMinorTickIndex)
             {
-                double clamped = ComputeDampedAngleForTest(deg, _step, _supportsCustomRatios);
-                SetBothTransformsImmediate(clamped);
+                _lastMinorTickIndex = curTickIdx;
+                KnobAcousticEngine.PlayMinorTick();
             }
         }
 
@@ -2337,16 +2379,35 @@ namespace NovaFSR
             StepByDelta(dir);
         }
 
+        private int StepToNextAnchor(int dir)
+        {
+            if (dir > 0)
+            {
+                for (int i = 0; i < AnchorPercents.Length; i++)
+                {
+                    if (AnchorPercents[i] > _percent) return AnchorPercents[i];
+                }
+                return AnchorPercents[AnchorPercents.Length - 1];
+            }
+            for (int i = AnchorPercents.Length - 1; i >= 0; i--)
+            {
+                if (AnchorPercents[i] < _percent) return AnchorPercents[i];
+            }
+            return AnchorPercents[0];
+        }
+
         private void StepByDelta(int dir)
         {
             int target;
-            if (_supportsCustomRatios)
-                target = ClampStep(_step + dir);
+            if (!_supportsCustomRatios)
+                target = (dir > 0) ? 100 : DriverEngine.DefaultScalePercent;
+            else if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+                target = StepToNextAnchor(dir);
             else
-                target = (dir > 0) ? 15 : 10;
+                target = ClampPercent(_percent + dir);
 
-            if (target != _step)
-                SetStep(target, true, true);
+            if (target != _percent)
+                SetPercent(target, true, true);
             else
                 KnobAcousticEngine.PlayEndStop();
         }
@@ -2455,31 +2516,40 @@ namespace NovaFSR
 
         private void UpdateTextAndTicksOnly()
         {
-            double ratio = _step / 10.0;
-            int pct = (int)Math.Round(100.0 / ratio);
-            _ratioText.Text = string.Format("{0:0.0}×", ratio);
-            _pctText.Text = string.Format("{0}%", pct);
-            System.Windows.Automation.AutomationProperties.SetName(this, string.Format("渲染倍率 {0:0.0} 倍", ratio));
-
-            int activeIdx = _step - 10;
-            for (int i = 0; i < 6; i++)
+            float ratio = DriverEngine.PercentToScaleRatio(_percent);
+            if (_percent >= 100)
             {
-                bool isLit = (i == activeIdx);
-                bool isAllowed = _supportsCustomRatios || i == 0 || i == 5;
+                _ratioNumRun.FontSize = 46;
+                _ratioSignRun.FontSize = 32;
+            }
+            else
+            {
+                _ratioNumRun.FontSize = 52;
+                _ratioSignRun.FontSize = 36;
+            }
+            _ratioNumRun.Text = _percent.ToString();
+            _pctText.Text = string.Format("{0:0.00}×", ratio);
+            System.Windows.Automation.AutomationProperties.SetName(this, string.Format("渲染比例 {0}%（{1:0.00} 倍）", _percent, ratio));
+
+            for (int i = 0; i < AnchorPercents.Length; i++)
+            {
+                int ap = AnchorPercents[i];
+                bool isLit = (_percent == ap);
+                bool isAllowed = _supportsCustomRatios || ap == DriverEngine.DefaultScalePercent || ap == DriverEngine.MaxScalePercent;
                 if (_majorTicks[i] != null)
                 {
                     _majorTicks[i].Stroke = isLit
                         ? TitaniumPalette.PopOrange
                         : (isAllowed ? TitaniumPalette.KnobTickMajor : TitaniumPalette.KnobTickDisabled);
                 }
-                if (_stepButtons[i] != null)
+                if (_anchorButtons[i] != null)
                 {
-                    _stepButtons[i].IsEnabled = !_isFeatureAvailable || isAllowed;
-                    _stepButtons[i].Cursor = !_isFeatureAvailable ? Cursors.Help : Cursors.Hand;
-                    _stepButtons[i].Foreground = isLit
+                    _anchorButtons[i].IsEnabled = !_isFeatureAvailable || isAllowed;
+                    _anchorButtons[i].Cursor = !_isFeatureAvailable ? Cursors.Help : Cursors.Hand;
+                    _anchorButtons[i].Foreground = isLit
                         ? TitaniumPalette.PopOrangeDark
                         : (isAllowed ? TitaniumPalette.Ink : TitaniumPalette.KnobTickDisabled);
-                    _stepButtons[i].Opacity = isAllowed ? 1.0 : 0.45;
+                    _anchorButtons[i].Opacity = isAllowed ? 1.0 : 0.45;
                 }
             }
         }
@@ -2487,7 +2557,7 @@ namespace NovaFSR
         private void UpdateVisuals(bool animate, bool immediate, bool playAudio)
         {
             UpdateTextAndTicksOnly();
-            double targetAngle = AngleForStep(_step);
+            double targetAngle = AngleForPercent(_percent);
             if (!animate || immediate || !SystemParameters.ClientAreaAnimation)
             {
                 SetBothTransformsImmediate(targetAngle);
@@ -2814,12 +2884,12 @@ namespace NovaFSR
             bd.SetValue(Border.BackgroundProperty, TitaniumPalette.ChipBg);
             bd.SetValue(Border.BorderBrushProperty, TitaniumPalette.ChipBorderTop);
             bd.SetValue(Border.BorderThicknessProperty, new Thickness(0, 1, 0, 0));
-            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
 
             var bot = new FrameworkElementFactory(typeof(Border));
             bot.SetValue(Border.CornerRadiusProperty, new CornerRadius(TitaniumPalette.CurrentTheme == UiThemeKind.Y2K ? 9 : 5));
             bot.SetValue(Border.BorderBrushProperty, TitaniumPalette.ChipBorderBottom);
             bot.SetValue(Border.BorderThicknessProperty, new Thickness(0, 0, 0, 1));
+            bot.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
             var cp = new FrameworkElementFactory(typeof(ContentPresenter));
             cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
             cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
@@ -2862,7 +2932,7 @@ namespace NovaFSR
             icon.Margin = new Thickness(0, 0, 11, 0);
             labelBlock = new TextBlock
             {
-                Text = "启用 Exact 加速",
+                Text = "开启FSR4",
                 FontFamily = TitaniumFonts.Serif,
                 FontSize = 16,
                 FontWeight = FontWeights.SemiBold,

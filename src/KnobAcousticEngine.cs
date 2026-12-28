@@ -94,14 +94,12 @@ namespace NovaFSR
             {
                 try
                 {
-                    bool prevMuted = IsMuted;
-                    // Preview always plays the mechanical sequence even if user is checking before unmuting
+                    // Preview always plays the mechanical sequence without racing against UI mute toggles
                     PlayPinnedDirect(MinorTickPtr);
                     Thread.Sleep(55);
                     PlayPinnedDirect(MinorTickPtr);
                     Thread.Sleep(60);
                     PlayPinnedDirect(MajorDetentPtr);
-                    IsMuted = prevMuted;
                 }
                 catch { }
             });
